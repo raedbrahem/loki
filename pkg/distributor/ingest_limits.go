@@ -220,6 +220,7 @@ func (l *ingestLimits) EnforceLimits(ctx context.Context, tenant string, streams
 		results, err = l.ExceedsLimits(ctx, tenant, streams)
 	}
 	if err != nil {
+		level.Error(l.logger).Log("msg", "failed to check limits", "tenant", tenant, "err", err)
 		return streams, []KeyedStream{}, err
 	}
 	// Fast path. No results means all streams were accepted and there were
@@ -338,7 +339,6 @@ func (l *ingestLimits) ExceedsLimits(ctx context.Context, tenant string, streams
 	resp, err := l.client.ExceedsLimits(ctx, req)
 	if err != nil {
 		l.requestsFailed.WithLabelValues("ExceedsLimits").Inc()
-		level.Error(l.logger).Log("msg", "failed to check limits", "tenant", tenant, "err", err)
 		return nil, err
 	}
 	return resp.Results, nil
