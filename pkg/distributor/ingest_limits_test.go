@@ -9,6 +9,7 @@ import (
 
 	"github.com/coder/quartz"
 	"github.com/go-kit/log"
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
@@ -28,11 +29,22 @@ type mockIngestLimitsFrontendClient struct {
 	exceedsLimitsResponseErr     error
 	// lastExceedsLimitsRequest is the most recent request received.
 	lastExceedsLimitsRequest atomic.Pointer[proto.ExceedsLimitsRequest]
+	// requireOrgID fails requests whose context does not carry the org ID of
+	// the tenant, as the real client does when it sends the org ID to the
+	// limits service.
+	requireOrgID bool
 }
 
 // Implements the ingestLimitsFrontendClient interface.
-func (c *mockIngestLimitsFrontendClient) ExceedsLimits(_ context.Context, r *proto.ExceedsLimitsRequest) (*proto.ExceedsLimitsResponse, error) {
+func (c *mockIngestLimitsFrontendClient) ExceedsLimits(ctx context.Context, r *proto.ExceedsLimitsRequest) (*proto.ExceedsLimitsResponse, error) {
 	c.calls.Add(1)
+	if c.requireOrgID {
+		orgID, err := user.ExtractOrgID(ctx)
+		if err != nil {
+			return nil, err
+		}
+		require.Equal(c.t, r.Tenant, orgID)
+	}
 	c.lastExceedsLimitsRequest.Store(r)
 	if c.expectedExceedsLimitsRequest != nil {
 		require.Equal(c.t, c.expectedExceedsLimitsRequest, r)
@@ -370,7 +382,8 @@ func TestIngestLimits_ExceedsLimits(t *testing.T) {
 
 func TestIngestLimits_EnforceLimits_Batching(t *testing.T) {
 	client := &mockIngestLimitsFrontendClient{
-		t: t,
+		t:            t,
+		requireOrgID: true,
 		exceedsLimitsResponse: &proto.ExceedsLimitsResponse{
 			Results: []*proto.ExceedsLimitsResult{{
 				StreamHash: 2,
@@ -413,7 +426,7 @@ func TestIngestLimits_EnforceLimits_Batching(t *testing.T) {
 }
 
 func TestIngestLimits_EnforceLimits_BatchingCanceled(t *testing.T) {
-	client := &mockIngestLimitsFrontendClient{t: t, exceedsLimitsResponse: &proto.ExceedsLimitsResponse{}}
+	client := &mockIngestLimitsFrontendClient{t: t, requireOrgID: true, exceedsLimitsResponse: &proto.ExceedsLimitsResponse{}}
 	l := newIngestLimits(client, time.Hour, time.Second, log.NewNopLogger(), prometheus.NewRegistry())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -424,7 +437,7 @@ func TestIngestLimits_EnforceLimits_BatchingCanceled(t *testing.T) {
 }
 
 func TestIngestLimits_EnforceLimits_BatchingFirstCallerCanceled(t *testing.T) {
-	client := &mockIngestLimitsFrontendClient{t: t, exceedsLimitsResponse: &proto.ExceedsLimitsResponse{}}
+	client := &mockIngestLimitsFrontendClient{t: t, requireOrgID: true, exceedsLimitsResponse: &proto.ExceedsLimitsResponse{}}
 	l := newIngestLimits(client, 100*time.Millisecond, time.Second, log.NewNopLogger(), prometheus.NewRegistry())
 	ctx, cancel := context.WithCancel(context.Background())
 	firstErr := make(chan error, 1)
@@ -460,7 +473,8 @@ func TestIngestLimits_EnforceLimits_BatchingFirstCallerCanceled(t *testing.T) {
 
 func TestIngestLimits_EnforceLimits_BatchingDeduplicates(t *testing.T) {
 	client := &mockIngestLimitsFrontendClient{
-		t: t,
+		t:            t,
+		requireOrgID: true,
 		exceedsLimitsResponse: &proto.ExceedsLimitsResponse{
 			Results: []*proto.ExceedsLimitsResult{{
 				StreamHash: 1,

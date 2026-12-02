@@ -12,6 +12,7 @@ import (
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/ring"
 	ring_client "github.com/grafana/dskit/ring/client"
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
@@ -316,8 +317,11 @@ func (l *ingestLimits) doBatch(b *ingestLimitsBatch) {
 		b.err = context.Cause(b.ctx)
 		return
 	}
-	// The batch is closed, so its streams are no longer modified.
-	b.results, b.err = l.ExceedsLimits(b.ctx, b.tenant, streams)
+	// The batch is closed, so its streams are no longer modified. The context
+	// of the batch is not derived from the context of any caller, so it does
+	// not carry the org ID that the client sends to the limits service.
+	ctx := user.InjectOrgID(b.ctx, b.tenant)
+	b.results, b.err = l.ExceedsLimits(ctx, b.tenant, streams)
 }
 
 // ExceedsLimits checks all streams against the per-tenant limits. It returns
