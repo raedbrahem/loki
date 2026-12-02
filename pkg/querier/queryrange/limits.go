@@ -320,10 +320,15 @@ func NewQuerySizeLimiterMiddleware(
 	return newLogQuerySizeLimiterMiddleware(engineOpts, logger, limits, nil, false, statsHandler...)
 }
 
-// newLogQuerySizeLimiterMiddleware enforces max_query_bytes_read on log queries.
-// splitter must be the splitter SplitByIntervalMiddleware uses. A recheck counts
-// a sub-request the filter scans in full, and that is one of these splits. A nil
-// splitter means the request is not split, so the filter sees the request itself.
+// newLogQuerySizeLimiterMiddleware enforces max_query_bytes_read on log queries
+// and on instant metric queries.
+//
+// splitter must be the splitter that runs after the limiter. For a log query
+// that is SplitByIntervalMiddleware's splitter, and a recheck counts a
+// sub-request the filter scans in full as one of those splits. For an instant
+// metric query it is the range-vector splitter, and a recheck counts each
+// slice the filter sees. A nil splitter means the request is not split, so
+// the filter sees the request itself.
 // shardedQueries is true when the shard middleware runs after the limiter.
 func newLogQuerySizeLimiterMiddleware(
 	engineOpts logql.EngineOpts,
@@ -435,15 +440,28 @@ func (q *querySizeLimiter) estimateBytes(ctx context.Context, tenantIDs []string
 	return queryBytes, fullCtxBytes, ctxWider, nil
 }
 
-// split returns the splits that the splitter makes of r, or nil when r is not split.
+// split returns the time splits that the splitter makes of r, or nil when r is not split.
 //
 // It does not split requests other than *LokiRequest, because metricQuerySplitter panics
-// on them.
+// on them. Overlap scaling uses these splits. An instant query has none: its range-vector
+// slices do not re-read each other's data.
 func (q *querySizeLimiter) split(tenantIDs []string, r queryrangebase.Request) []queryrangebase.Request {
+	if _, ok := r.(*LokiRequest); !ok {
+		return nil
+	}
+	return q.subRequests(tenantIDs, r)
+}
+
+// subRequests returns the sub-requests the filter sees for r, or nil when r is not split.
+// A log or metric range query is split by time. An instant metric query is split by its
+// range vector.
+func (q *querySizeLimiter) subRequests(tenantIDs []string, r queryrangebase.Request) []queryrangebase.Request {
 	if q.splitter == nil {
 		return nil
 	}
-	if _, ok := r.(*LokiRequest); !ok {
+	switch r.(type) {
+	case *LokiRequest, *LokiInstantRequest:
+	default:
 		return nil
 	}
 	splits, enabled := q.splitter.split(time.Now().UTC(), tenantIDs, r)
@@ -729,20 +747,16 @@ func (q *querySizeLimiter) hintEstimateParts(result LoglineHintResult, tenantIDs
 	if hints == nil {
 		return nil
 	}
-	expr, err := syntax.ParseExpr(r.GetQuery())
-	if err != nil {
+	if _, err := syntax.ParseExpr(r.GetQuery()); err != nil {
 		return []hintEstimatePart{{
 			ranges: hints,
 			splits: q.split(tenantIDs, r),
 		}}
 	}
-	groups, groupsErr := syntax.MatcherGroups(expr)
-	_, metric := expr.(syntax.SampleExpr)
-
-	splits := q.split(tenantIDs, r)
+	splits := q.subRequests(tenantIDs, r)
 	if len(splits) == 0 {
-		// Splitting is off, or this request is not split by time. The filter
-		// sees the request as one sub-request.
+		// Splitting is off, or this request is not split. The filter sees the
+		// request as one sub-request.
 		splits = []queryrangebase.Request{r}
 	}
 
@@ -754,15 +768,12 @@ func (q *querySizeLimiter) hintEstimateParts(result LoglineHintResult, tenantIDs
 		narrowed   int
 	)
 	for _, s := range splits {
-		readStart, readEnd := s.GetStart(), s.GetEnd()
-		if groupsErr == nil && len(groups) == 1 {
-			readStart, readEnd = groups[0].Widen(s.GetStart(), s.GetEnd())
-		}
+		readStart, readEnd, metric, logLookback := splitReadWindow(s)
 		if splitPassesThrough(readEnd, result.IngesterCutoff, result.MinDate) {
 			// A log selector's querier read also includes the engine lookback.
 			// The filter's passthrough check does not, so the check above uses
 			// readEnd and the counted window starts earlier.
-			if groupsErr == nil && len(groups) == 1 && groups[0].Interval == 0 {
+			if logLookback {
 				readStart = readStart.Add(-q.maxLookBackPeriod)
 			}
 			fullRanges = append(fullRanges, logproto.HintTimeRange{Start: readStart, End: readEnd})
@@ -786,18 +797,25 @@ func (q *querySizeLimiter) hintEstimateParts(result LoglineHintResult, tenantIDs
 	}
 
 	var parts []hintEstimatePart
-	if len(fullSplits) > 0 {
+	// Instant slices are already the windows the filter reads, and those windows
+	// do not overlap. Scaling them by the parent range interval would count the
+	// parent interval again on every slice.
+	if _, ok := r.(*LokiInstantRequest); ok {
+		fullSplits = nil
+		hintSplits = nil
+	}
+	if len(fullRanges) > 0 {
 		parts = append(parts, hintEstimatePart{
 			ranges: &logproto.HintTimeRanges{Ranges: fullRanges},
 			splits: fullSplits,
 		})
 	}
-	if len(hintSplits) > 0 {
+	if len(hintRanges) > 0 {
 		parts = append(parts, hintEstimatePart{
 			ranges: &logproto.HintTimeRanges{Ranges: hintRanges},
 			splits: hintSplits,
 		})
-	} else if narrowed > 0 && len(fullSplits) == 0 {
+	} else if narrowed > 0 && len(fullRanges) == 0 {
 		// Every narrowed split matched nothing. An empty set counts no stored
 		// chunk. The index-stats tripperware still sees it, so it can add the
 		// ingester window the way it does for any other hinted call.
@@ -854,6 +872,25 @@ func exprProducesSketchShards(expr syntax.Expr, aggs []string) bool {
 		return true
 	})
 	return found
+}
+
+// splitReadWindow is the window the filter uses for one sub-request. metric is
+// true when the sub-request is a sample expression, so the overlap end is
+// exclusive. logLookback is true when the sub-request is one log selector:
+// a full scan of it also reads the engine lookback.
+func splitReadWindow(s queryrangebase.Request) (start, end time.Time, metric, logLookback bool) {
+	start, end = s.GetStart(), s.GetEnd()
+	expr, err := syntax.ParseExpr(s.GetQuery())
+	if err != nil {
+		return start, end, false, false
+	}
+	_, metric = expr.(syntax.SampleExpr)
+	groups, err := syntax.MatcherGroups(expr)
+	if err != nil || len(groups) != 1 {
+		return start, end, metric, false
+	}
+	start, end = groups[0].Widen(start, end)
+	return start, end, metric, groups[0].Interval == 0
 }
 
 // splitPassesThrough reports whether the logline filter scans a sub-request in

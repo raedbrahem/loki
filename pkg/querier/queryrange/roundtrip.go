@@ -1150,7 +1150,7 @@ func NewInstantMetricTripperware(
 			StatsCollectorMiddleware(),
 			NewLimitsMiddleware(limits),
 			NewHistogramGateMiddleware(engineOpts),
-			newLogQuerySizeLimiterMiddleware(engineOpts, log, limits, nil, cfg.ShardedQueries, statsHandler),
+			newLogQuerySizeLimiterMiddleware(engineOpts, log, limits, newInstantRangeSplitter(cfg, limits, cfg.InstantMetricQuerySplitAlign), cfg.ShardedQueries, statsHandler),
 			NewSplitByRangeMiddleware(log, cfg, engineOpts, limits, cfg.InstantMetricQuerySplitAlign, metrics.rangeMapper),
 		}
 

@@ -1412,8 +1412,8 @@ func TestQuerySizeLimiter_HintedSplitOverlapUsesTheMax(t *testing.T) {
 		return &IndexStatsResponse{Response: &logproto.IndexStatsResponse{Bytes: bytes}}, nil
 	})
 	middleware := newSplitQuerySizeLimiterMiddleware(engine, util_log.Logger, fakeLimits{maxQueryBytesRead: 2200}, staticSplitter{splits: []queryrangebase.Request{
-		&LokiRequest{StartTs: from, EndTs: from.Add(20 * time.Minute)},
-		&LokiRequest{StartTs: from.Add(20 * time.Minute), EndTs: to},
+		&LokiRequest{Query: `sum(count_over_time({app="foo"}[1h]))`, StartTs: from, EndTs: from.Add(20 * time.Minute)},
+		&LokiRequest{Query: `sum(count_over_time({app="foo"}[1h]))`, StartTs: from.Add(20 * time.Minute), EndTs: to},
 	}}, false, stats)
 	ctx := user.InjectOrgID(context.Background(), "foo")
 	ctx = WithLoglineHintLookup(ctx, func(context.Context) (LoglineHintResult, error) {
@@ -1479,6 +1479,71 @@ func TestQuerySizeLimiter_PassthroughBytesAreNotScaledByHintedOverlap(t *testing
 		Path:    "/query_range",
 	})
 	require.NoError(t, err)
+}
+
+func TestQuerySizeLimiter_InstantRangeSplitsUseTheSliceWindows(t *testing.T) {
+	end := time.Date(2026, 10, 9, 16, 0, 0, 0, time.UTC)
+	const bytesPerHour = 1000
+	stats := queryrangebase.HandlerFunc(func(_ context.Context, req queryrangebase.Request) (queryrangebase.Response, error) {
+		r := req.(*logproto.IndexStatsRequest)
+		covered := r.Through.Sub(r.From)
+		if r.HintRanges != nil {
+			covered = hintCoverage(r.From.Time(), r.Through.Time(), r.HintRanges)
+		}
+		return &IndexStatsResponse{Response: &logproto.IndexStatsResponse{
+			Bytes: uint64(covered) * bytesPerHour / uint64(time.Hour),
+		}}, nil
+	})
+	engine := testEngineOpts
+	engine.MaxLookBackPeriod = 0
+	query := `sum(count_over_time({app="foo"}[4h]))`
+	request := &LokiInstantRequest{Query: query, TimeTs: end, Path: "/loki/api/v1/query"}
+
+	run := func(t *testing.T, align bool, limit int, result LoglineHintResult) error {
+		t.Helper()
+		limits := fakeLimits{
+			maxQueryBytesRead:          limit,
+			instantMetricSplitDuration: map[string]time.Duration{"foo": time.Hour},
+		}
+		ctx := user.InjectOrgID(context.Background(), "foo")
+		ctx = WithLoglineHintLookup(ctx, func(context.Context) (LoglineHintResult, error) {
+			return result, nil
+		})
+		_, err := newLogQuerySizeLimiterMiddleware(engine, util_log.Logger, limits, newInstantRangeSplitter(Config{}, limits, align), false, stats).Wrap(
+			queryrangebase.HandlerFunc(func(context.Context, queryrangebase.Request) (queryrangebase.Response, error) {
+				return &LokiResponse{Status: "success"}, nil
+			}),
+		).Do(ctx, request)
+		return err
+	}
+
+	for _, align := range []bool{false, true} {
+		t.Run(fmt.Sprintf("align=%t", align), func(t *testing.T) {
+			t.Run("only the slice past the ingester cutoff is counted in full", func(t *testing.T) {
+				// The unfiltered 4h range is 4000 bytes. Empty hints match nothing,
+				// and only the latest 1h slice ends after the cutoff.
+				err := run(t, align, 1500, LoglineHintResult{
+					Ranges:         &logproto.HintTimeRanges{},
+					IngesterCutoff: end.Add(-30 * time.Minute),
+				})
+				require.NoError(t, err)
+			})
+
+			t.Run("the hint cap applies to each slice", func(t *testing.T) {
+				// One minute in two different slices. A cap of one range on the
+				// whole 4h window would merge the gap between them.
+				err := run(t, align, 500, LoglineHintResult{
+					Ranges: &logproto.HintTimeRanges{Ranges: []logproto.HintTimeRange{
+						{Start: end.Add(-3*time.Hour - 30*time.Minute), End: end.Add(-3*time.Hour - 29*time.Minute)},
+						{Start: end.Add(-90 * time.Minute), End: end.Add(-89 * time.Minute)},
+					}},
+					IngesterCutoff: end,
+					MaxRanges:      1,
+				})
+				require.NoError(t, err)
+			})
+		})
+	}
 }
 
 func TestQuerySizeLimiter_CoarsenedHintGapsAreCounted(t *testing.T) {

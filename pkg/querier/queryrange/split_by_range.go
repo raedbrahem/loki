@@ -4,16 +4,20 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/httpgrpc"
 	"github.com/grafana/dskit/tenant"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/promql/parser"
 
 	"github.com/grafana/loki/v3/pkg/loghttp"
 	"github.com/grafana/loki/v3/pkg/logql"
 	"github.com/grafana/loki/v3/pkg/logql/model/stats"
+	"github.com/grafana/loki/v3/pkg/logql/syntax"
+	"github.com/grafana/loki/v3/pkg/querier/plan"
 	"github.com/grafana/loki/v3/pkg/querier/queryrange/queryrangebase"
 	util_log "github.com/grafana/loki/v3/pkg/util/log"
 	"github.com/grafana/loki/v3/pkg/util/marshal"
@@ -162,4 +166,116 @@ func (s *splitByRange) Do(ctx context.Context, request queryrangebase.Request) (
 	default:
 		return nil, fmt.Errorf("unexpected downstream response type (%T)", res.Data.Type())
 	}
+}
+
+// instantRangeSplitter lists the sub-requests NewSplitByRangeMiddleware sends
+// to the logline filter. The query size limiter uses the same slices, so a
+// recheck applies the ingester cutoff and the hint cap to each slice.
+type instantRangeSplitter struct {
+	limits        Limits
+	chunkPolicy   chunkSplitIntervalPolicy
+	dataObjPolicy *dataObjSplitIntervalPolicy
+	splitAlign    bool
+	metrics       *logql.MapperMetrics
+}
+
+func newInstantRangeSplitter(cfg Config, limits Limits, splitAlign bool) *instantRangeSplitter {
+	return &instantRangeSplitter{
+		limits:        limits,
+		chunkPolicy:   newChunkSplitIntervalPolicy(limits),
+		dataObjPolicy: newDataObjSplitIntervalPolicy(cfg, limits),
+		splitAlign:    splitAlign,
+		// The mapper records a parse on every call. A private registry keeps
+		// that out of the range-mapper metrics the middleware already records
+		// when it splits the same query.
+		metrics: logql.NewRangeMapperMetrics(prometheus.NewRegistry()),
+	}
+}
+
+func (s *instantRangeSplitter) policy(tenantIDs []string, req *LokiInstantRequest) splitIntervalPolicy {
+	expr, err := planExpr(req.Plan, req.Query)
+	if err == nil && s.dataObjPolicy.shouldUse(tenantIDs, expr, req.TimeTs, req.TimeTs) {
+		return s.dataObjPolicy
+	}
+	return s.chunkPolicy
+}
+
+func (s *instantRangeSplitter) split(_ time.Time, tenantIDs []string, req queryrangebase.Request) ([]queryrangebase.Request, bool) {
+	ir, ok := req.(*LokiInstantRequest)
+	if !ok {
+		return nil, false
+	}
+	expr, err := planExpr(ir.Plan, ir.Query)
+	if err != nil {
+		return nil, false
+	}
+	interval := s.policy(tenantIDs, ir).instantQueryInterval(tenantIDs)
+	if interval <= 0 {
+		return nil, false
+	}
+	stats := logql.NewMapperStats()
+	var mapper logql.RangeMapper
+	if s.splitAlign {
+		mapper, err = logql.NewRangeMapperWithSplitAlign(interval, ir.TimeTs, s.metrics, stats)
+	} else {
+		mapper, err = logql.NewRangeMapper(interval, s.metrics, stats)
+	}
+	if err != nil {
+		return nil, false
+	}
+	noop, mapped, err := mapper.Parse(expr)
+	if err != nil || noop || mapped == nil {
+		return nil, false
+	}
+	slices := instantSliceRequests(ir, mapped, s.splitAlign)
+	if len(slices) <= 1 {
+		return nil, false
+	}
+	return slices, true
+}
+
+// instantSliceRequests is the instant request the filter sees for each
+// downstream expression in mapped. splitAlign removes the offset and shifts
+// the timestamp, which is what the downstreamer does for an aligned split.
+func instantSliceRequests(base *LokiInstantRequest, mapped syntax.Expr, splitAlign bool) []queryrangebase.Request {
+	var reqs []queryrangebase.Request
+	mapped.Walk(func(e syntax.Expr) bool {
+		concat, ok := e.(*logql.ConcatSampleExpr)
+		if !ok || concat.SampleExpr == nil {
+			return true
+		}
+		expr := concat.SampleExpr
+		ts := base.TimeTs
+		if splitAlign {
+			expr, ts = dropInstantOffset(expr, ts)
+		}
+		reqs = append(reqs, &LokiInstantRequest{
+			Query:     expr.String(),
+			Limit:     base.Limit,
+			TimeTs:    ts,
+			Direction: base.Direction,
+			Path:      base.Path,
+			Shards:    base.Shards,
+			Plan:      &plan.QueryPlan{AST: expr},
+		})
+		return true
+	})
+	return reqs
+}
+
+// dropInstantOffset returns expr with its range offsets removed and ts shifted
+// back by each offset. It matches withoutOffset for an instant request, whose
+// start and end are the same timestamp.
+func dropInstantOffset(expr syntax.SampleExpr, ts time.Time) (syntax.SampleExpr, time.Time) {
+	expr = syntax.MustClone(expr)
+	expr.Walk(func(e syntax.Expr) bool {
+		rng, ok := e.(*syntax.RangeAggregationExpr)
+		if !ok || rng.Left == nil || rng.Left.Offset == 0 {
+			return true
+		}
+		ts = ts.Add(-rng.Left.Offset)
+		rng.Left.Offset = 0
+		return true
+	})
+	return expr, ts
 }
