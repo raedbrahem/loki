@@ -2,6 +2,7 @@ package queryrange
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -608,7 +609,10 @@ func (q *querySizeLimiter) Do(ctx context.Context, r queryrangebase.Request) (qu
 		// than this request and already over the limit cannot be lowered by those
 		// hints, so the recheck does not wait for the lookup.
 		if q.loglineHints && bytesRead > uint64(maxBytesRead) && !(ctxWider && ctxBytes > uint64(maxBytesRead)) {
-			hinted := q.bytesWithLoglineHints(ctx, tenantIDs, r, bytesRead)
+			hinted, err := q.bytesWithLoglineHints(ctx, tenantIDs, r, bytesRead)
+			if err != nil {
+				return nil, err
+			}
 			if hinted != bytesRead {
 				level.Debug(log).Log("msg", "rechecked query size with logline hints", "unfiltered_bytes", bytesRead, "hinted_bytes", hinted)
 				bytesRead = hinted
@@ -631,26 +635,45 @@ func (q *querySizeLimiter) Do(ctx context.Context, r queryrangebase.Request) (qu
 // the filter will still let queriers read. It returns unfiltered when no live lookup
 // will narrow the query, or when the hinted stats call fails: the unfiltered estimate
 // already exceeds the limit, and a failed recheck must not allow it.
-func (q *querySizeLimiter) bytesWithLoglineHints(ctx context.Context, tenantIDs []string, r queryrangebase.Request, unfiltered uint64) uint64 {
+//
+// A canceled context is returned as-is. The client aborted the query, and that is
+// not a byte-limit rejection.
+func (q *querySizeLimiter) bytesWithLoglineHints(ctx context.Context, tenantIDs []string, r queryrangebase.Request, unfiltered uint64) (uint64, error) {
 	lookup := LoglineHintLookupFromContext(ctx)
 	if lookup == nil {
-		return unfiltered
+		return unfiltered, nil
 	}
 	// A sketch shard that misses the hints is scanned in full. The shard
 	// middleware has not rewritten the query yet, so detect that rewrite here
 	// and keep the unfiltered estimate. Waiting for the lookup cannot lower it.
 	if q.sketchShardsPassThrough(tenantIDs, r.GetQuery()) {
-		return unfiltered
+		return unfiltered, nil
 	}
 	result, err := lookup(ctx)
-	if err != nil || result.Ranges == nil {
-		return unfiltered
+	if err != nil {
+		if isContextDone(err) {
+			return 0, err
+		}
+		return unfiltered, nil
+	}
+	if err = ctx.Err(); err != nil {
+		return 0, err
+	}
+	if result.Ranges == nil {
+		return unfiltered, nil
 	}
 	hinted, _, _, err := q.estimateBytes(ctx, tenantIDs, r, q.hintRangesForEstimate(result, tenantIDs, r))
 	if err != nil {
-		return unfiltered
+		if isContextDone(err) {
+			return 0, err
+		}
+		return unfiltered, nil
 	}
-	return hinted
+	return hinted, nil
+}
+
+func isContextDone(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // hintRangesForEstimate returns the ranges index stats should count. A split

@@ -1807,6 +1807,22 @@ func TestQuerySizeLimiter_RechecksWithLoglineHints(t *testing.T) {
 		require.Equal(t, 1, lookups)
 	})
 
+	t.Run("a canceled lookup is not a byte-limit rejection", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(user.InjectOrgID(context.Background(), "foo"))
+		ctx = WithLoglineHintLookup(ctx, func(ctx context.Context) (LoglineHintResult, error) {
+			cancel()
+			return LoglineHintResult{}, ctx.Err()
+		})
+		handler := NewQuerySizeLimiterMiddleware(testEngineOpts, util_log.Logger, limits, statsHandler(hintedBytes, nil, &[]statsCall{})).Wrap(
+			queryrangebase.HandlerFunc(func(context.Context, queryrangebase.Request) (queryrangebase.Response, error) {
+				return &LokiResponse{Status: "success"}, nil
+			}),
+		)
+		_, err := handler.Do(ctx, request)
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotErrorIs(t, err, logqlerr.ErrMaxQueryBytesRead)
+	})
+
 	t.Run("an equal context still rechecks", func(t *testing.T) {
 		var calls []statsCall
 		ctx := querylimits.InjectQueryLimitsContextIntoContext(context.Background(), querylimits.Context{
