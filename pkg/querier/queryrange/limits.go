@@ -309,9 +309,24 @@ func NewQuerySizeLimiterMiddleware(
 	limits Limits,
 	statsHandler ...queryrangebase.Handler,
 ) queryrangebase.Middleware {
+	return newLogQuerySizeLimiterMiddleware(engineOpts, logger, limits, nil, statsHandler...)
+}
+
+// newLogQuerySizeLimiterMiddleware enforces max_query_bytes_read on log queries.
+// splitter must be the splitter SplitByIntervalMiddleware uses. A recheck counts
+// a sub-request the filter scans in full, and that is one of these splits. A nil
+// splitter means the request is not split, so the filter sees the request itself.
+func newLogQuerySizeLimiterMiddleware(
+	engineOpts logql.EngineOpts,
+	logger log.Logger,
+	limits Limits,
+	splitter splitter,
+	statsHandler ...queryrangebase.Handler,
+) queryrangebase.Middleware {
 	return queryrangebase.MiddlewareFunc(func(next queryrangebase.Handler) queryrangebase.Handler {
 		q := newQuerySizeLimiter(next, engineOpts, logger, limits.MaxQueryBytesRead, maxQueryBytesReadSpec, statsHandler...)
 		q.loglineHints = true
+		q.splitter = splitter
 		return q
 	})
 }
@@ -591,24 +606,85 @@ func (q *querySizeLimiter) Do(ctx context.Context, r queryrangebase.Request) (qu
 	return q.next.Do(ctx, r)
 }
 
-// bytesWithLoglineHints returns the bytes r reads when index stats count only the chunks
-// that overlap the logline hint ranges. It returns unfiltered when no live lookup will
-// narrow the query, or when the hinted stats call fails: the unfiltered estimate already
-// exceeds the limit, and a failed recheck must not allow it.
+// bytesWithLoglineHints returns the bytes r reads when index stats count the chunks
+// the filter will still let queriers read. It returns unfiltered when no live lookup
+// will narrow the query, or when the hinted stats call fails: the unfiltered estimate
+// already exceeds the limit, and a failed recheck must not allow it.
 func (q *querySizeLimiter) bytesWithLoglineHints(ctx context.Context, tenantIDs []string, r queryrangebase.Request, unfiltered uint64) uint64 {
 	lookup := LoglineHintLookupFromContext(ctx)
 	if lookup == nil {
 		return unfiltered
 	}
-	hints, err := lookup(ctx)
-	if err != nil || hints == nil {
+	result, err := lookup(ctx)
+	if err != nil || result.Ranges == nil {
 		return unfiltered
 	}
-	hinted, err := q.estimateBytes(ctx, tenantIDs, r, hints)
+	hinted, err := q.estimateBytes(ctx, tenantIDs, r, q.coverPassthroughSplits(result, tenantIDs, r))
 	if err != nil {
 		return unfiltered
 	}
 	return hinted
+}
+
+// coverPassthroughSplits unions the read window of every split the filter scans
+// in full into hints. Index stats count a chunk that overlaps any range, so one
+// range with no document shard counts every stream in that window. Splits the
+// filter narrows keep the hint ranges.
+//
+// The filter scans a whole sub-request when its read end is after the ingester
+// cutoff or not after the index min date, including the store data before the
+// cutoff. Hint ranges alone do not cover that data.
+func (q *querySizeLimiter) coverPassthroughSplits(result LoglineHintResult, tenantIDs []string, r queryrangebase.Request) *logproto.HintTimeRanges {
+	hints := result.Ranges
+	if hints == nil {
+		return nil
+	}
+	expr, err := syntax.ParseExpr(r.GetQuery())
+	if err != nil {
+		return hints
+	}
+	groups, groupsErr := syntax.MatcherGroups(expr)
+
+	splits := q.split(tenantIDs, r)
+	if len(splits) == 0 {
+		// Splitting is off, or this request is not split by time. The filter
+		// sees the request as one sub-request.
+		splits = []queryrangebase.Request{r}
+	}
+
+	var extra []logproto.HintTimeRange
+	for _, s := range splits {
+		readStart, readEnd := s.GetStart(), s.GetEnd()
+		if groupsErr == nil && len(groups) == 1 {
+			readStart, readEnd = groups[0].Widen(s.GetStart(), s.GetEnd())
+		}
+		if !splitPassesThrough(readEnd, result.IngesterCutoff, result.MinDate) {
+			continue
+		}
+		// A log selector's querier read also includes the engine lookback. The
+		// filter's passthrough check does not, so the check above uses readEnd
+		// and the counted window starts earlier.
+		if groupsErr == nil && len(groups) == 1 && groups[0].Interval == 0 {
+			readStart = readStart.Add(-q.maxLookBackPeriod)
+		}
+		extra = append(extra, logproto.HintTimeRange{Start: readStart, End: readEnd})
+	}
+	if len(extra) == 0 {
+		return hints
+	}
+	ranges := make([]logproto.HintTimeRange, 0, len(hints.Ranges)+len(extra))
+	ranges = append(ranges, hints.Ranges...)
+	ranges = append(ranges, extra...)
+	return &logproto.HintTimeRanges{Ranges: ranges}
+}
+
+// splitPassesThrough reports whether the logline filter scans a sub-request in
+// full. readEnd is the end of the window the filter compares with the boundaries.
+func splitPassesThrough(readEnd, ingesterCutoff, minDate time.Time) bool {
+	if readEnd.After(ingesterCutoff) {
+		return true
+	}
+	return !minDate.IsZero() && !readEnd.After(minDate)
 }
 
 // splitBytesRead scales bytes to the bytes that splits read together. bytes is the index
