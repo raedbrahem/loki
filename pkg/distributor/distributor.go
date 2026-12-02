@@ -327,7 +327,7 @@ func New(
 	if cfg.IngestLimitsBatchingEnabled {
 		ingestLimitsBatchInterval = cfg.IngestLimitsBatchInterval
 	}
-	ingestLimits := newIngestLimits(limitsFrontendClient, ingestLimitsBatchInterval, cfg.IngestLimitsBatchTimeout, registerer)
+	ingestLimits := newIngestLimits(limitsFrontendClient, ingestLimitsBatchInterval, cfg.IngestLimitsBatchTimeout, logger, registerer)
 
 	var kafkaWriter KafkaProducer
 	if cfg.KafkaEnabled {

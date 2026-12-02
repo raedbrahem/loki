@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/ring"
 	ring_client "github.com/grafana/dskit/ring/client"
 	"github.com/prometheus/client_golang/prometheus"
@@ -158,6 +160,7 @@ type ingestLimitsBatch struct {
 
 type ingestLimits struct {
 	client         ingestLimitsFrontendClient
+	logger         log.Logger
 	requests       *prometheus.CounterVec
 	requestsFailed *prometheus.CounterVec
 	// batchInterval is how long a batch waits for more callers. If zero then
@@ -176,9 +179,10 @@ type ingestLimits struct {
 // each other are sent as one request, and each request is given
 // batchRequestTimeout to complete. If batchInterval is zero, batching is
 // disabled and batchRequestTimeout is unused.
-func newIngestLimits(client ingestLimitsFrontendClient, batchInterval, batchRequestTimeout time.Duration, r prometheus.Registerer) *ingestLimits {
+func newIngestLimits(client ingestLimitsFrontendClient, batchInterval, batchRequestTimeout time.Duration, logger log.Logger, r prometheus.Registerer) *ingestLimits {
 	return &ingestLimits{
 		client:              client,
+		logger:              logger,
 		batchInterval:       batchInterval,
 		batchRequestTimeout: batchRequestTimeout,
 		batches:             make(map[string]*ingestLimitsBatch),
@@ -330,6 +334,7 @@ func (l *ingestLimits) ExceedsLimits(ctx context.Context, tenant string, streams
 	resp, err := l.client.ExceedsLimits(ctx, req)
 	if err != nil {
 		l.requestsFailed.WithLabelValues("ExceedsLimits").Inc()
+		level.Error(l.logger).Log("msg", "failed to check limits", "tenant", tenant, "err", err)
 		return nil, err
 	}
 	return resp.Results, nil

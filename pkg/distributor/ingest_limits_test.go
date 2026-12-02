@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/coder/quartz"
+	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
@@ -262,7 +263,7 @@ func TestIngestLimits_EnforceLimits(t *testing.T) {
 				exceedsLimitsResponse:        test.response,
 				exceedsLimitsResponseErr:     test.responseErr,
 			}
-			l := newIngestLimits(&mockClient, 0, 0, prometheus.NewRegistry())
+			l := newIngestLimits(&mockClient, 0, 0, log.NewNopLogger(), prometheus.NewRegistry())
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			accepted, rejected, err := l.EnforceLimits(ctx, test.tenant, test.streams)
@@ -352,7 +353,7 @@ func TestIngestLimits_ExceedsLimits(t *testing.T) {
 				exceedsLimitsResponse:        test.response,
 				exceedsLimitsResponseErr:     test.responseErr,
 			}
-			l := newIngestLimits(&mockClient, 0, 0, prometheus.NewRegistry())
+			l := newIngestLimits(&mockClient, 0, 0, log.NewNopLogger(), prometheus.NewRegistry())
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			res, err := l.ExceedsLimits(ctx, test.tenant, test.streams)
@@ -377,7 +378,7 @@ func TestIngestLimits_EnforceLimits_Batching(t *testing.T) {
 			}},
 		},
 	}
-	l := newIngestLimits(client, 50*time.Millisecond, time.Second, prometheus.NewRegistry())
+	l := newIngestLimits(client, 50*time.Millisecond, time.Second, log.NewNopLogger(), prometheus.NewRegistry())
 	stream := func(hash uint64) KeyedStream {
 		return KeyedStream{HashKeyNoShard: hash}
 	}
@@ -413,7 +414,7 @@ func TestIngestLimits_EnforceLimits_Batching(t *testing.T) {
 
 func TestIngestLimits_EnforceLimits_BatchingCanceled(t *testing.T) {
 	client := &mockIngestLimitsFrontendClient{t: t, exceedsLimitsResponse: &proto.ExceedsLimitsResponse{}}
-	l := newIngestLimits(client, time.Hour, time.Second, prometheus.NewRegistry())
+	l := newIngestLimits(client, time.Hour, time.Second, log.NewNopLogger(), prometheus.NewRegistry())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, _, err := l.EnforceLimits(ctx, "test", []KeyedStream{{HashKeyNoShard: 1}})
@@ -424,7 +425,7 @@ func TestIngestLimits_EnforceLimits_BatchingCanceled(t *testing.T) {
 
 func TestIngestLimits_EnforceLimits_BatchingFirstCallerCanceled(t *testing.T) {
 	client := &mockIngestLimitsFrontendClient{t: t, exceedsLimitsResponse: &proto.ExceedsLimitsResponse{}}
-	l := newIngestLimits(client, 100*time.Millisecond, time.Second, prometheus.NewRegistry())
+	l := newIngestLimits(client, 100*time.Millisecond, time.Second, log.NewNopLogger(), prometheus.NewRegistry())
 	ctx, cancel := context.WithCancel(context.Background())
 	firstErr := make(chan error, 1)
 	go func() {
@@ -467,7 +468,7 @@ func TestIngestLimits_EnforceLimits_BatchingDeduplicates(t *testing.T) {
 			}},
 		},
 	}
-	l := newIngestLimits(client, 50*time.Millisecond, time.Second, prometheus.NewRegistry())
+	l := newIngestLimits(client, 50*time.Millisecond, time.Second, log.NewNopLogger(), prometheus.NewRegistry())
 	// Each stream has one 10 byte entry.
 	stream := func(hash uint64) KeyedStream {
 		return KeyedStream{
