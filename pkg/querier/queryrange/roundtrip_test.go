@@ -2023,6 +2023,7 @@ type fakeLimits struct {
 	tsdbShardingStrategy        func(context.Context, string) string
 	streamFirstEnabled          map[string]bool
 	dataObjQueryStartTime       map[string]time.Time
+	shardAggregations           []string
 }
 
 func (f fakeLimits) QuerySplitDuration(key string) time.Duration {
@@ -2162,7 +2163,7 @@ func (f fakeLimits) TSDBShardingStrategy(ctx context.Context, userID string) str
 }
 
 func (f fakeLimits) ShardAggregations(string) []string {
-	return nil
+	return f.shardAggregations
 }
 
 func (f fakeLimits) StreamFirstExecutionEnabled(user string) bool {

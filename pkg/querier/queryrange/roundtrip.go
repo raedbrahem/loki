@@ -698,7 +698,7 @@ func NewLogFilterTripperware(cfg Config, engineOpts logql.EngineOpts, log log.Lo
 			QueryMetricsMiddleware(metrics.QueryMetrics),
 			StatsCollectorMiddleware(),
 			NewLimitsMiddleware(limits),
-			newLogQuerySizeLimiterMiddleware(engineOpts, log, limits, logSplitter, statsHandler),
+			newLogQuerySizeLimiterMiddleware(engineOpts, log, limits, logSplitter, cfg.ShardedQueries, statsHandler),
 		}
 
 		queryRangeMiddleware = append(queryRangeMiddleware,
@@ -1026,7 +1026,7 @@ func NewMetricTripperware(cfg Config, engineOpts logql.EngineOpts, log log.Logge
 
 		queryRangeMiddleware = append(
 			queryRangeMiddleware,
-			newSplitQuerySizeLimiterMiddleware(engineOpts, log, limits, metricSplitter, statsHandler),
+			newSplitQuerySizeLimiterMiddleware(engineOpts, log, limits, metricSplitter, cfg.ShardedQueries, statsHandler),
 		)
 
 		queryRangeMiddleware = append(queryRangeMiddleware,
@@ -1150,7 +1150,7 @@ func NewInstantMetricTripperware(
 			StatsCollectorMiddleware(),
 			NewLimitsMiddleware(limits),
 			NewHistogramGateMiddleware(engineOpts),
-			NewQuerySizeLimiterMiddleware(engineOpts, log, limits, statsHandler),
+			newLogQuerySizeLimiterMiddleware(engineOpts, log, limits, nil, cfg.ShardedQueries, statsHandler),
 			NewSplitByRangeMiddleware(log, cfg, engineOpts, limits, cfg.InstantMetricQuerySplitAlign, metrics.rangeMapper),
 		}
 

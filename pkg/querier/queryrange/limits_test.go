@@ -943,7 +943,7 @@ func Test_MaxQuerySize(t *testing.T) {
 
 		splitter := newMetricQuerySplitter(Config{}, limits, q.iqo)
 		handler := queryrangebase.MergeMiddlewares(
-			newSplitQuerySizeLimiterMiddleware(testEngineOpts, util_log.Logger, limits, splitter, statsHandler),
+			newSplitQuerySizeLimiterMiddleware(testEngineOpts, util_log.Logger, limits, splitter, false, statsHandler),
 			SplitByIntervalMiddleware(testSchemas, limits, DefaultCodec, splitter, nilMetrics),
 		).Wrap(splitHandler)
 
@@ -1055,7 +1055,7 @@ func Test_MaxQuerySize(t *testing.T) {
 		splitter := newRecordingSplitter()
 		_, promHandler := promqlResult(matrix)
 
-		handler := newSplitQuerySizeLimiterMiddleware(testEngineOpts, util_log.Logger, limits, splitter, statsHandler).Wrap(promHandler)
+		handler := newSplitQuerySizeLimiterMiddleware(testEngineOpts, util_log.Logger, limits, splitter, false, statsHandler).Wrap(promHandler)
 
 		ctx := querylimits.InjectQueryLimitsContextIntoContext(user.InjectOrgID(context.Background(), "foo"), querylimits.Context{
 			Expr: query,
@@ -1086,7 +1086,7 @@ func Test_MaxQuerySize(t *testing.T) {
 		splitter := newRecordingSplitter()
 		_, promHandler := promqlResult(matrix)
 
-		handler := newSplitQuerySizeLimiterMiddleware(testEngineOpts, util_log.Logger, limits, splitter, statsHandler).Wrap(promHandler)
+		handler := newSplitQuerySizeLimiterMiddleware(testEngineOpts, util_log.Logger, limits, splitter, false, statsHandler).Wrap(promHandler)
 
 		limitsCtx.Expr = query
 		now := time.Now().UTC()
@@ -1606,7 +1606,7 @@ func TestQuerySizeLimiter_RechecksWithLoglineHints(t *testing.T) {
 	t.Run("split limiter rechecks the same way", func(t *testing.T) {
 		var calls []statsCall
 		continued, lookups := run(t,
-			newSplitQuerySizeLimiterMiddleware(testEngineOpts, util_log.Logger, limits, nil, statsHandler(hintedBytes, nil, &calls)),
+			newSplitQuerySizeLimiterMiddleware(testEngineOpts, util_log.Logger, limits, nil, false, statsHandler(hintedBytes, nil, &calls)),
 			context.Background(),
 			func(context.Context) (LoglineHintResult, error) { return hintResult(hints), nil },
 		)
@@ -1813,7 +1813,7 @@ func TestQuerySizeLimiter_HintEstimateCountsPassthroughSplits(t *testing.T) {
 		}
 		var calls []*logproto.IndexStatsRequest
 		err := exec(t,
-			newSplitQuerySizeLimiterMiddleware(engine, util_log.Logger, fakeLimits{maxQueryBytesRead: 10_000}, intervalSplitter{interval: time.Hour}, stats(&calls)),
+			newSplitQuerySizeLimiterMiddleware(engine, util_log.Logger, fakeLimits{maxQueryBytesRead: 10_000}, intervalSplitter{interval: time.Hour}, false, stats(&calls)),
 			req,
 			LoglineHintResult{Ranges: &logproto.HintTimeRanges{}, IngesterCutoff: end.Add(-3 * time.Hour)},
 		)
@@ -1834,7 +1834,7 @@ func TestQuerySizeLimiter_HintEstimateCountsPassthroughSplits(t *testing.T) {
 		limits := fakeLimits{maxQueryBytesRead: 10_000}
 		var calls []*logproto.IndexStatsRequest
 		err := exec(t,
-			newLogQuerySizeLimiterMiddleware(engine, util_log.Logger, limits, newDefaultSplitter(limits, nil), stats(&calls)),
+			newLogQuerySizeLimiterMiddleware(engine, util_log.Logger, limits, newDefaultSplitter(limits, nil), false, stats(&calls)),
 			req,
 			LoglineHintResult{Ranges: &logproto.HintTimeRanges{}, IngesterCutoff: end.Add(-3 * time.Hour)},
 		)
@@ -1858,7 +1858,7 @@ func TestQuerySizeLimiter_HintEstimateCountsPassthroughSplits(t *testing.T) {
 		}
 		var calls []*logproto.IndexStatsRequest
 		err := exec(t,
-			newLogQuerySizeLimiterMiddleware(engine, util_log.Logger, limits, newDefaultSplitter(limits, nil), stats(&calls)),
+			newLogQuerySizeLimiterMiddleware(engine, util_log.Logger, limits, newDefaultSplitter(limits, nil), false, stats(&calls)),
 			req,
 			LoglineHintResult{Ranges: &logproto.HintTimeRanges{}, IngesterCutoff: end.Add(-30 * time.Minute)},
 		)
@@ -1882,7 +1882,7 @@ func TestQuerySizeLimiter_HintEstimateCountsPassthroughSplits(t *testing.T) {
 		limits := fakeLimits{maxQueryBytesRead: 1000}
 		var calls []*logproto.IndexStatsRequest
 		err := exec(t,
-			newLogQuerySizeLimiterMiddleware(engine, util_log.Logger, limits, newDefaultSplitter(limits, nil), stats(&calls)),
+			newLogQuerySizeLimiterMiddleware(engine, util_log.Logger, limits, newDefaultSplitter(limits, nil), false, stats(&calls)),
 			req,
 			LoglineHintResult{
 				Ranges:         &logproto.HintTimeRanges{},
@@ -1894,5 +1894,82 @@ func TestQuerySizeLimiter_HintEstimateCountsPassthroughSplits(t *testing.T) {
 		require.Len(t, calls, 2)
 		window := calls[1].Through.Sub(calls[1].From)
 		require.Equal(t, window, hintCoverage(calls[1].From.Time(), calls[1].Through.Time(), calls[1].HintRanges))
+	})
+}
+
+func TestQuerySizeLimiter_SketchShardsKeepTheUnfilteredEstimate(t *testing.T) {
+	const (
+		unfilteredBytes = 1000
+		hintedBytes     = 10
+		limit           = 100
+	)
+	end := testTime
+	request := &LokiRequest{
+		StartTs: end.Add(-time.Hour),
+		EndTs:   end,
+		Path:    "/query_range",
+	}
+	statsHandler := queryrangebase.HandlerFunc(func(_ context.Context, req queryrangebase.Request) (queryrangebase.Response, error) {
+		r := req.(*logproto.IndexStatsRequest)
+		bytes := uint64(unfilteredBytes)
+		if r.HintRanges != nil {
+			bytes = hintedBytes
+		}
+		return &IndexStatsResponse{Response: &logproto.IndexStatsResponse{Bytes: bytes}}, nil
+	})
+
+	run := func(t *testing.T, query string, sharded bool, aggs []string) (continued bool, lookups int) {
+		t.Helper()
+		request.Query = query
+		lookupCalls := atomic.NewInt32(0)
+		ctx := user.InjectOrgID(context.Background(), "foo")
+		ctx = WithLoglineHintLookup(ctx, func(context.Context) (LoglineHintResult, error) {
+			lookupCalls.Inc()
+			return LoglineHintResult{Ranges: &logproto.HintTimeRanges{}, IngesterCutoff: end}, nil
+		})
+		limits := fakeLimits{maxQueryBytesRead: limit, shardAggregations: aggs}
+		handler := newLogQuerySizeLimiterMiddleware(testEngineOpts, util_log.Logger, limits, nil, sharded, statsHandler).Wrap(
+			queryrangebase.HandlerFunc(func(context.Context, queryrangebase.Request) (queryrangebase.Response, error) {
+				continued = true
+				return &LokiResponse{Status: "success"}, nil
+			}),
+		)
+		_, err := handler.Do(ctx, request)
+		if continued {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, logqlerr.ErrMaxQueryBytesRead)
+		}
+		return continued, int(lookupCalls.Load())
+	}
+
+	t.Run("approx_topk is not rechecked when sketch sharding is enabled", func(t *testing.T) {
+		continued, lookups := run(t, `approx_topk(10, count_over_time({app="foo"}[5m]))`, true, []string{logql.SupportApproxTopk})
+		require.False(t, continued)
+		require.Zero(t, lookups)
+	})
+
+	t.Run("grouped quantile_over_time is not rechecked when sketch sharding is enabled", func(t *testing.T) {
+		continued, lookups := run(t, `quantile_over_time(0.99, {app="foo"} | unwrap latency [5m]) by (status)`, true, []string{logql.ShardQuantileOverTime})
+		require.False(t, continued)
+		require.Zero(t, lookups)
+	})
+
+	t.Run("ungrouped quantile_over_time is rechecked", func(t *testing.T) {
+		continued, lookups := run(t, `quantile_over_time(0.99, {app="foo"} | unwrap latency [5m])`, true, []string{logql.ShardQuantileOverTime})
+		require.True(t, continued)
+		require.Equal(t, 1, lookups)
+	})
+
+	t.Run("approx_topk is rechecked when queries are not sharded", func(t *testing.T) {
+		continued, lookups := run(t, `approx_topk(10, count_over_time({app="foo"}[5m]))`, false, []string{logql.SupportApproxTopk})
+		require.True(t, continued)
+		require.Equal(t, 1, lookups)
+	})
+
+	t.Run("approx_topk is rechecked when sketch sharding is disabled", func(t *testing.T) {
+		continued, lookups := run(t, `approx_topk(10, count_over_time({app="foo"}[5m]))`, true, nil)
+		require.True(t, continued)
+		require.Equal(t, 1, lookups)
 	})
 }

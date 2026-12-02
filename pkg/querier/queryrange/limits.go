@@ -264,6 +264,13 @@ type querySizeLimiter struct {
 	// loglineHints rechecks an over-limit estimate with the logline hint ranges.
 	// The querier byte limit leaves it false: that limit runs per shard.
 	loglineHints bool
+
+	// shardedQueries is true when the shard middleware runs after this limiter.
+	// Sketch shards that middleware builds cannot be answered with an empty
+	// response, so a hint miss still reads them.
+	shardedQueries bool
+	// shardAggregations returns the shard aggregations enabled for a tenant.
+	shardAggregations func(string) []string
 }
 
 func newQuerySizeLimiter(
@@ -309,24 +316,28 @@ func NewQuerySizeLimiterMiddleware(
 	limits Limits,
 	statsHandler ...queryrangebase.Handler,
 ) queryrangebase.Middleware {
-	return newLogQuerySizeLimiterMiddleware(engineOpts, logger, limits, nil, statsHandler...)
+	return newLogQuerySizeLimiterMiddleware(engineOpts, logger, limits, nil, false, statsHandler...)
 }
 
 // newLogQuerySizeLimiterMiddleware enforces max_query_bytes_read on log queries.
 // splitter must be the splitter SplitByIntervalMiddleware uses. A recheck counts
 // a sub-request the filter scans in full, and that is one of these splits. A nil
 // splitter means the request is not split, so the filter sees the request itself.
+// shardedQueries is true when the shard middleware runs after the limiter.
 func newLogQuerySizeLimiterMiddleware(
 	engineOpts logql.EngineOpts,
 	logger log.Logger,
 	limits Limits,
 	splitter splitter,
+	shardedQueries bool,
 	statsHandler ...queryrangebase.Handler,
 ) queryrangebase.Middleware {
 	return queryrangebase.MiddlewareFunc(func(next queryrangebase.Handler) queryrangebase.Handler {
 		q := newQuerySizeLimiter(next, engineOpts, logger, limits.MaxQueryBytesRead, maxQueryBytesReadSpec, statsHandler...)
 		q.loglineHints = true
 		q.splitter = splitter
+		q.shardedQueries = shardedQueries
+		q.shardAggregations = limits.ShardAggregations
 		return q
 	})
 }
@@ -344,6 +355,7 @@ func newSplitQuerySizeLimiterMiddleware(
 	logger log.Logger,
 	limits Limits,
 	splitter splitter,
+	shardedQueries bool,
 	statsHandler queryrangebase.Handler,
 ) queryrangebase.Middleware {
 	return queryrangebase.MiddlewareFunc(func(next queryrangebase.Handler) queryrangebase.Handler {
@@ -351,6 +363,8 @@ func newSplitQuerySizeLimiterMiddleware(
 		q.splitter = splitter
 		q.maxQueryLookback = limits.MaxQueryLookback
 		q.loglineHints = true
+		q.shardedQueries = shardedQueries
+		q.shardAggregations = limits.ShardAggregations
 		return q
 	})
 }
@@ -615,6 +629,12 @@ func (q *querySizeLimiter) bytesWithLoglineHints(ctx context.Context, tenantIDs 
 	if lookup == nil {
 		return unfiltered
 	}
+	// A sketch shard that misses the hints is scanned in full. The shard
+	// middleware has not rewritten the query yet, so detect that rewrite here
+	// and keep the unfiltered estimate. Waiting for the lookup cannot lower it.
+	if q.sketchShardsPassThrough(tenantIDs, r.GetQuery()) {
+		return unfiltered
+	}
 	result, err := lookup(ctx)
 	if err != nil || result.Ranges == nil {
 		return unfiltered
@@ -676,6 +696,56 @@ func (q *querySizeLimiter) coverPassthroughSplits(result LoglineHintResult, tena
 	ranges = append(ranges, hints.Ranges...)
 	ranges = append(ranges, extra...)
 	return &logproto.HintTimeRanges{Ranges: ranges}
+}
+
+// sketchShardsPassThrough reports whether the shard middleware will turn query
+// into sketch shards the filter cannot skip. A miss then scans each shard's
+// whole read window, so the hinted estimate must not drop below the unfiltered one.
+func (q *querySizeLimiter) sketchShardsPassThrough(tenantIDs []string, query string) bool {
+	if !q.shardedQueries || q.shardAggregations == nil {
+		return false
+	}
+	expr, err := syntax.ParseExpr(query)
+	if err != nil {
+		return false
+	}
+	var aggs []string
+	for _, id := range tenantIDs {
+		aggs = append(aggs, q.shardAggregations(id)...)
+	}
+	return exprProducesSketchShards(expr, aggs)
+}
+
+// exprProducesSketchShards reports whether ShardMapper rewrites expr into
+// count-min or quantile sketch shards when aggs is the enabled shard aggregations.
+// Quantile sketch shards are only built when the aggregation reduces labels.
+// An ungrouped quantile_over_time stays a range aggregation the filter can skip.
+func exprProducesSketchShards(expr syntax.Expr, aggs []string) bool {
+	approx := slices.Contains(aggs, logql.SupportApproxTopk)
+	quantile := slices.Contains(aggs, logql.ShardQuantileOverTime)
+	if !approx && !quantile {
+		return false
+	}
+	found := false
+	expr.Walk(func(e syntax.Expr) bool {
+		if found {
+			return false
+		}
+		switch e := e.(type) {
+		case *syntax.VectorAggregationExpr:
+			if approx && e.Operation == syntax.OpTypeApproxTopK {
+				found = true
+				return false
+			}
+		case *syntax.RangeAggregationExpr:
+			if quantile && e.Operation == syntax.OpRangeTypeQuantile && syntax.ReducesLabels(e) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 // splitPassesThrough reports whether the logline filter scans a sub-request in
