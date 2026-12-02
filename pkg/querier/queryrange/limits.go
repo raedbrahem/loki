@@ -416,24 +416,9 @@ func (q *querySizeLimiter) estimateBytes(ctx context.Context, tenantIDs []string
 	defer sp.End()
 
 	lookbackStart := q.lookbackStart(ctx, tenantIDs)
-
-	queryLimitCtx := querylimits.ExtractQueryLimitsContextFromContext(ctx)
-	fullCtxBytes := uint64(0)
-	ctxWider := false
-	if queryLimitCtx != nil && queryLimitCtx.Expr != "" && !queryLimitCtx.From.IsZero() && !queryLimitCtx.To.IsZero() {
-		if limitsCtx, ok := withinMaxQueryLookback(*queryLimitCtx, lookbackStart); ok {
-			ctxWider = limitsCtx.From.Before(r.GetStart()) || limitsCtx.To.After(r.GetEnd())
-			var err error
-			fullCtxBytes, err = q.getBytesForQueryAndRange(ctx, limitsCtx.Expr, limitsCtx.From, limitsCtx.To, lookbackStart, func() []queryrangebase.Request {
-				if ctxReq := contextRequest(r, &limitsCtx); ctxReq != nil {
-					return q.split(tenantIDs, ctxReq)
-				}
-				return nil
-			}, nil)
-			if err != nil {
-				return 0, 0, false, err
-			}
-		}
+	fullCtxBytes, ctxWider, err := q.contextBytes(ctx, tenantIDs, r, lookbackStart)
+	if err != nil {
+		return 0, 0, false, err
 	}
 
 	queryBytes, err := q.getBytesForQueryAndRange(ctx, r.GetQuery(), r.GetStart(), r.GetEnd(), lookbackStart, func() []queryrangebase.Request {
@@ -662,35 +647,94 @@ func (q *querySizeLimiter) bytesWithLoglineHints(ctx context.Context, tenantIDs 
 	if result.Ranges == nil {
 		return unfiltered, nil
 	}
-	hinted, _, _, err := q.estimateBytes(ctx, tenantIDs, r, q.hintRangesForEstimate(result, tenantIDs, r))
+	// A full scan and a hinted split read different windows. Index stats of the
+	// union is one number, and scaling that number by the deepest overlap counts
+	// the full scan once for every hinted split that overlaps it. Estimate the
+	// two and add them. A chunk that is in both is read by both.
+	lookbackStart := q.lookbackStart(ctx, tenantIDs)
+	var queryBytes uint64
+	for _, part := range q.hintEstimateParts(result, tenantIDs, r) {
+		n, err := q.getBytesForQueryAndRange(ctx, r.GetQuery(), r.GetStart(), r.GetEnd(), lookbackStart, func() []queryrangebase.Request {
+			return part.splits
+		}, part.ranges)
+		if err != nil {
+			if isContextDone(err) {
+				return 0, err
+			}
+			return unfiltered, nil
+		}
+		queryBytes += n
+	}
+	// The query-limits context stays unfiltered. An equal context can still be
+	// larger than the hinted query, and that total stands.
+	ctxBytes, _, err := q.contextBytes(ctx, tenantIDs, r, lookbackStart)
 	if err != nil {
 		if isContextDone(err) {
 			return 0, err
 		}
 		return unfiltered, nil
 	}
-	return hinted, nil
+	if ctxBytes > queryBytes {
+		return ctxBytes, nil
+	}
+	return queryBytes, nil
+}
+
+// contextBytes is the unfiltered size of the query-limits context, and whether
+// the range that was counted is strictly wider than r. It is zero when the
+// request has no context.
+func (q *querySizeLimiter) contextBytes(ctx context.Context, tenantIDs []string, r queryrangebase.Request, lookbackStart time.Time) (uint64, bool, error) {
+	queryLimitCtx := querylimits.ExtractQueryLimitsContextFromContext(ctx)
+	if queryLimitCtx == nil || queryLimitCtx.Expr == "" || queryLimitCtx.From.IsZero() || queryLimitCtx.To.IsZero() {
+		return 0, false, nil
+	}
+	limitsCtx, ok := withinMaxQueryLookback(*queryLimitCtx, lookbackStart)
+	if !ok {
+		return 0, false, nil
+	}
+	ctxWider := limitsCtx.From.Before(r.GetStart()) || limitsCtx.To.After(r.GetEnd())
+	bytes, err := q.getBytesForQueryAndRange(ctx, limitsCtx.Expr, limitsCtx.From, limitsCtx.To, lookbackStart, func() []queryrangebase.Request {
+		if ctxReq := contextRequest(r, &limitsCtx); ctxReq != nil {
+			return q.split(tenantIDs, ctxReq)
+		}
+		return nil
+	}, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	return bytes, ctxWider, nil
+}
+
+// hintEstimatePart is one population of chunks the recheck counts. ranges is
+// what index stats overlaps. splits are the sub-requests that read those
+// chunks, and the overlap scale uses only them.
+type hintEstimatePart struct {
+	ranges *logproto.HintTimeRanges
+	splits []queryrangebase.Request
 }
 
 func isContextDone(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// hintRangesForEstimate returns the ranges index stats should count. A split
-// the filter scans in full contributes its whole read window. A split the
-// filter narrows contributes the ranges the filter attaches, after the same
-// per-request cap, so gaps that coarsening merges are counted too.
+// hintEstimateParts splits the recheck into the windows the filter scans in
+// full and the windows it narrows. Each part is scaled by the overlap of the
+// splits that read it. A chunk in both parts is read by both, so the caller
+// adds the two estimates.
 //
 // Index stats count a chunk that overlaps any range. A range with no document
 // shard counts every stream in that window.
-func (q *querySizeLimiter) hintRangesForEstimate(result LoglineHintResult, tenantIDs []string, r queryrangebase.Request) *logproto.HintTimeRanges {
+func (q *querySizeLimiter) hintEstimateParts(result LoglineHintResult, tenantIDs []string, r queryrangebase.Request) []hintEstimatePart {
 	hints := result.Ranges
 	if hints == nil {
 		return nil
 	}
 	expr, err := syntax.ParseExpr(r.GetQuery())
 	if err != nil {
-		return hints
+		return []hintEstimatePart{{
+			ranges: hints,
+			splits: q.split(tenantIDs, r),
+		}}
 	}
 	groups, groupsErr := syntax.MatcherGroups(expr)
 	_, metric := expr.(syntax.SampleExpr)
@@ -702,7 +746,13 @@ func (q *querySizeLimiter) hintRangesForEstimate(result LoglineHintResult, tenan
 		splits = []queryrangebase.Request{r}
 	}
 
-	var ranges []logproto.HintTimeRange
+	var (
+		fullRanges []logproto.HintTimeRange
+		fullSplits []queryrangebase.Request
+		hintRanges []logproto.HintTimeRange
+		hintSplits []queryrangebase.Request
+		narrowed   int
+	)
 	for _, s := range splits {
 		readStart, readEnd := s.GetStart(), s.GetEnd()
 		if groupsErr == nil && len(groups) == 1 {
@@ -715,7 +765,8 @@ func (q *querySizeLimiter) hintRangesForEstimate(result LoglineHintResult, tenan
 			if groupsErr == nil && len(groups) == 1 && groups[0].Interval == 0 {
 				readStart = readStart.Add(-q.maxLookBackPeriod)
 			}
-			ranges = append(ranges, logproto.HintTimeRange{Start: readStart, End: readEnd})
+			fullRanges = append(fullRanges, logproto.HintTimeRange{Start: readStart, End: readEnd})
+			fullSplits = append(fullSplits, s)
 			continue
 		}
 		// Metric overlap uses the exclusive end the filter uses. Log splits
@@ -724,10 +775,35 @@ func (q *querySizeLimiter) hintRangesForEstimate(result LoglineHintResult, tenan
 		if metric {
 			overlapEnd = readEnd.Add(time.Nanosecond)
 		}
+		narrowed++
 		attached, _ := AttachedHintRanges(hints.Ranges, readStart, overlapEnd, result.MaxRanges)
-		ranges = append(ranges, attached...)
+		if len(attached) == 0 {
+			// This split matches nothing. Keep looking: a later split may match.
+			continue
+		}
+		hintRanges = append(hintRanges, attached...)
+		hintSplits = append(hintSplits, s)
 	}
-	return &logproto.HintTimeRanges{Ranges: ranges}
+
+	var parts []hintEstimatePart
+	if len(fullSplits) > 0 {
+		parts = append(parts, hintEstimatePart{
+			ranges: &logproto.HintTimeRanges{Ranges: fullRanges},
+			splits: fullSplits,
+		})
+	}
+	if len(hintSplits) > 0 {
+		parts = append(parts, hintEstimatePart{
+			ranges: &logproto.HintTimeRanges{Ranges: hintRanges},
+			splits: hintSplits,
+		})
+	} else if narrowed > 0 && len(fullSplits) == 0 {
+		// Every narrowed split matched nothing. An empty set counts no stored
+		// chunk. The index-stats tripperware still sees it, so it can add the
+		// ingester window the way it does for any other hinted call.
+		parts = append(parts, hintEstimatePart{ranges: &logproto.HintTimeRanges{}})
+	}
+	return parts
 }
 
 // sketchShardsPassThrough reports whether the shard middleware will turn query
@@ -807,7 +883,8 @@ func splitPassesThrough(readEnd, ingesterCutoff, minDate time.Time) bool {
 // hinted stats are not spread evenly: the chunks that overlap the hint ranges can all sit
 // in the splits that read a byte the most times. Scale by that overlap instead of the
 // average, so the recheck does not under-count them. The unfiltered estimate keeps the
-// average.
+// average. splits is only the sub-requests that read this stats result. A full scan is
+// scaled with the other full scans, not with the hinted splits.
 func splitBytesRead(bytes uint64, grp syntax.MatcherRange, from, to, lookbackStart time.Time, splits []queryrangebase.Request, hinted bool) uint64 {
 	if grp.Interval <= 0 || len(splits) < 2 {
 		return bytes

@@ -1433,6 +1433,54 @@ func TestQuerySizeLimiter_HintedSplitOverlapUsesTheMax(t *testing.T) {
 	require.ErrorIs(t, err, logqlerr.ErrMaxQueryBytesRead)
 }
 
+func TestQuerySizeLimiter_PassthroughBytesAreNotScaledByHintedOverlap(t *testing.T) {
+	// Two hourly splits of a 2h query, each reading a 1h range vector. The later
+	// split ends after the ingester cutoff, so the filter scans it in full. The
+	// earlier split is narrowed to one minute. The splits overlap, and scaling
+	// the full scan by that overlap rejects a query the filter has narrowed.
+	end := time.Date(2026, 10, 9, 16, 40, 0, 0, time.UTC)
+	start := end.Add(-2 * time.Hour)
+	const bytesPerHour = 1000
+	stats := queryrangebase.HandlerFunc(func(_ context.Context, req queryrangebase.Request) (queryrangebase.Response, error) {
+		r := req.(*logproto.IndexStatsRequest)
+		covered := r.Through.Sub(r.From)
+		if r.HintRanges != nil {
+			covered = hintCoverage(r.From.Time(), r.Through.Time(), r.HintRanges)
+		}
+		return &IndexStatsResponse{Response: &logproto.IndexStatsResponse{
+			Bytes: uint64(covered) * bytesPerHour / uint64(time.Hour),
+		}}, nil
+	})
+	engine := testEngineOpts
+	engine.MaxLookBackPeriod = 0
+	// The unfiltered 2h query plus its range vector is 4000 bytes. The full
+	// scan is 2h (2000) and the hinted minute is a few bytes. 2500 sits between
+	// that sum and the full scan multiplied by the two-split overlap.
+	middleware := newSplitQuerySizeLimiterMiddleware(engine, util_log.Logger, fakeLimits{maxQueryBytesRead: 2500}, staticSplitter{splits: []queryrangebase.Request{
+		&LokiRequest{Query: `sum(count_over_time({app="foo"}[1h]))`, StartTs: start, EndTs: start.Add(time.Hour)},
+		&LokiRequest{Query: `sum(count_over_time({app="foo"}[1h]))`, StartTs: start.Add(time.Hour), EndTs: end},
+	}}, false, stats)
+	ctx := user.InjectOrgID(context.Background(), "foo")
+	ctx = WithLoglineHintLookup(ctx, func(context.Context) (LoglineHintResult, error) {
+		return LoglineHintResult{
+			Ranges: &logproto.HintTimeRanges{Ranges: []logproto.HintTimeRange{{
+				Start: start.Add(-time.Hour + 30*time.Minute),
+				End:   start.Add(-time.Hour + 31*time.Minute),
+			}}},
+			IngesterCutoff: end.Add(-30 * time.Minute),
+		}, nil
+	})
+	_, err := middleware.Wrap(queryrangebase.HandlerFunc(func(context.Context, queryrangebase.Request) (queryrangebase.Response, error) {
+		return &LokiResponse{Status: "success"}, nil
+	})).Do(ctx, &LokiRequest{
+		Query:   `sum(count_over_time({app="foo"}[1h]))`,
+		StartTs: start,
+		EndTs:   end,
+		Path:    "/query_range",
+	})
+	require.NoError(t, err)
+}
+
 func TestQuerySizeLimiter_CoarsenedHintGapsAreCounted(t *testing.T) {
 	end := testTime.Truncate(time.Millisecond)
 	start := end.Add(-time.Hour)
