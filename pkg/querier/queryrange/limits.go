@@ -639,22 +639,21 @@ func (q *querySizeLimiter) bytesWithLoglineHints(ctx context.Context, tenantIDs 
 	if err != nil || result.Ranges == nil {
 		return unfiltered
 	}
-	hinted, err := q.estimateBytes(ctx, tenantIDs, r, q.coverPassthroughSplits(result, tenantIDs, r))
+	hinted, err := q.estimateBytes(ctx, tenantIDs, r, q.hintRangesForEstimate(result, tenantIDs, r))
 	if err != nil {
 		return unfiltered
 	}
 	return hinted
 }
 
-// coverPassthroughSplits unions the read window of every split the filter scans
-// in full into hints. Index stats count a chunk that overlaps any range, so one
-// range with no document shard counts every stream in that window. Splits the
-// filter narrows keep the hint ranges.
+// hintRangesForEstimate returns the ranges index stats should count. A split
+// the filter scans in full contributes its whole read window. A split the
+// filter narrows contributes the ranges the filter attaches, after the same
+// per-request cap, so gaps that coarsening merges are counted too.
 //
-// The filter scans a whole sub-request when its read end is after the ingester
-// cutoff or not after the index min date, including the store data before the
-// cutoff. Hint ranges alone do not cover that data.
-func (q *querySizeLimiter) coverPassthroughSplits(result LoglineHintResult, tenantIDs []string, r queryrangebase.Request) *logproto.HintTimeRanges {
+// Index stats count a chunk that overlaps any range. A range with no document
+// shard counts every stream in that window.
+func (q *querySizeLimiter) hintRangesForEstimate(result LoglineHintResult, tenantIDs []string, r queryrangebase.Request) *logproto.HintTimeRanges {
 	hints := result.Ranges
 	if hints == nil {
 		return nil
@@ -664,6 +663,7 @@ func (q *querySizeLimiter) coverPassthroughSplits(result LoglineHintResult, tena
 		return hints
 	}
 	groups, groupsErr := syntax.MatcherGroups(expr)
+	_, metric := expr.(syntax.SampleExpr)
 
 	splits := q.split(tenantIDs, r)
 	if len(splits) == 0 {
@@ -672,29 +672,31 @@ func (q *querySizeLimiter) coverPassthroughSplits(result LoglineHintResult, tena
 		splits = []queryrangebase.Request{r}
 	}
 
-	var extra []logproto.HintTimeRange
+	var ranges []logproto.HintTimeRange
 	for _, s := range splits {
 		readStart, readEnd := s.GetStart(), s.GetEnd()
 		if groupsErr == nil && len(groups) == 1 {
 			readStart, readEnd = groups[0].Widen(s.GetStart(), s.GetEnd())
 		}
-		if !splitPassesThrough(readEnd, result.IngesterCutoff, result.MinDate) {
+		if splitPassesThrough(readEnd, result.IngesterCutoff, result.MinDate) {
+			// A log selector's querier read also includes the engine lookback.
+			// The filter's passthrough check does not, so the check above uses
+			// readEnd and the counted window starts earlier.
+			if groupsErr == nil && len(groups) == 1 && groups[0].Interval == 0 {
+				readStart = readStart.Add(-q.maxLookBackPeriod)
+			}
+			ranges = append(ranges, logproto.HintTimeRange{Start: readStart, End: readEnd})
 			continue
 		}
-		// A log selector's querier read also includes the engine lookback. The
-		// filter's passthrough check does not, so the check above uses readEnd
-		// and the counted window starts earlier.
-		if groupsErr == nil && len(groups) == 1 && groups[0].Interval == 0 {
-			readStart = readStart.Add(-q.maxLookBackPeriod)
+		// Metric overlap uses the exclusive end the filter uses. Log splits
+		// stay on readEnd.
+		overlapEnd := readEnd
+		if metric {
+			overlapEnd = readEnd.Add(time.Nanosecond)
 		}
-		extra = append(extra, logproto.HintTimeRange{Start: readStart, End: readEnd})
+		attached, _ := AttachedHintRanges(hints.Ranges, readStart, overlapEnd, result.MaxRanges)
+		ranges = append(ranges, attached...)
 	}
-	if len(extra) == 0 {
-		return hints
-	}
-	ranges := make([]logproto.HintTimeRange, 0, len(hints.Ranges)+len(extra))
-	ranges = append(ranges, hints.Ranges...)
-	ranges = append(ranges, extra...)
 	return &logproto.HintTimeRanges{Ranges: ranges}
 }
 
