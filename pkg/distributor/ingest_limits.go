@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"sync"
+	"time"
 
 	"github.com/grafana/dskit/ring"
 	ring_client "github.com/grafana/dskit/ring/client"
@@ -138,15 +140,46 @@ func (c *ingestLimitsFrontendRingClient) walkInstances(ctx context.Context, inst
 	return lastErr
 }
 
+type ingestLimitsBatch struct {
+	tenant  string
+	streams []KeyedStream
+	// callers is the number of callers still waiting for the batch.
+	callers int
+	// ctx is canceled when the batch times out or the last caller leaves.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// results and err are written once, before done is closed.
+	results []*proto.ExceedsLimitsResult
+	err     error
+	done    chan struct{}
+}
+
 type ingestLimits struct {
 	client         ingestLimitsFrontendClient
 	requests       *prometheus.CounterVec
 	requestsFailed *prometheus.CounterVec
+	// batchInterval is how long a batch waits for more callers. If zero then
+	// disabled and each call sends its own request.
+	batchInterval time.Duration
+	// batchRequestTimeout bounds the ExceedsLimits request sent for a batch,
+	// in addition to the batch interval. The request is not tied to the
+	// context of any one caller, as the results are shared between callers.
+	batchRequestTimeout time.Duration
+	batchesMtx          sync.Mutex
+	batches             map[string]*ingestLimitsBatch
 }
 
-func newIngestLimits(client ingestLimitsFrontendClient, r prometheus.Registerer) *ingestLimits {
+// newIngestLimits returns an ingestLimits. If batchInterval is greater than
+// zero, calls to EnforceLimits for the same tenant within batchInterval of
+// each other are sent as one request, and each request is given
+// batchRequestTimeout to complete. If batchInterval is zero, batching is
+// disabled and batchRequestTimeout is unused.
+func newIngestLimits(client ingestLimitsFrontendClient, batchInterval, batchRequestTimeout time.Duration, r prometheus.Registerer) *ingestLimits {
 	return &ingestLimits{
-		client: client,
+		client:              client,
+		batchInterval:       batchInterval,
+		batchRequestTimeout: batchRequestTimeout,
+		batches:             make(map[string]*ingestLimitsBatch),
 		requests: promauto.With(r).NewCounterVec(prometheus.CounterOpts{
 			Name: "loki_distributor_ingest_limits_requests_total",
 			Help: "The total number of requests.",
@@ -166,8 +199,19 @@ func newIngestLimits(client ingestLimitsFrontendClient, r prometheus.Registerer)
 // for. Any other reason, such as limits.ReasonFailed for a stream that could
 // not have its limits checked, or a reason this distributor does not know,
 // accepts the stream: the limits fail open.
+//
+// If batching is enabled, the streams are sent to the limits service together
+// with the streams of other concurrent calls for the same tenant.
 func (l *ingestLimits) EnforceLimits(ctx context.Context, tenant string, streams []KeyedStream) ([]KeyedStream, []KeyedStream, error) {
-	results, err := l.ExceedsLimits(ctx, tenant, streams)
+	var (
+		results []*proto.ExceedsLimitsResult
+		err     error
+	)
+	if l.batchInterval > 0 {
+		results, err = l.exceedsLimitsBatched(ctx, tenant, streams)
+	} else {
+		results, err = l.ExceedsLimits(ctx, tenant, streams)
+	}
 	if err != nil {
 		return streams, []KeyedStream{}, err
 	}
@@ -203,6 +247,70 @@ func (l *ingestLimits) EnforceLimits(ctx context.Context, tenant string, streams
 		}
 	}
 	return accepted, rejected, nil
+}
+
+// exceedsLimitsBatched adds the streams to the next batch for the tenant,
+// and returns the results for the whole batch. The results can contain streams
+// from other callers.
+//
+// A new goroutine is spawned for each batch: it waits for the batch interval,
+// sends the request, and wakes the callers. Callers can abandon their call at
+// any time. When the last caller leaves, the entire batch is abandoned.
+func (l *ingestLimits) exceedsLimitsBatched(ctx context.Context, tenant string, streams []KeyedStream) ([]*proto.ExceedsLimitsResult, error) {
+	l.batchesMtx.Lock()
+	b, ok := l.batches[tenant]
+	if !ok {
+		b = &ingestLimitsBatch{tenant: tenant, done: make(chan struct{})}
+		b.ctx, b.cancel = context.WithTimeout(context.Background(), l.batchInterval+l.batchRequestTimeout)
+		l.batches[tenant] = b
+		go l.doBatch(b)
+	}
+	b.streams = append(b.streams, streams...)
+	b.callers++
+	l.batchesMtx.Unlock()
+
+	select {
+	case <-b.done:
+		return b.results, b.err
+	case <-ctx.Done():
+		l.batchesMtx.Lock()
+		b.callers--
+		if b.callers == 0 {
+			// No other callers, abandon the batch.
+			if l.batches[tenant] == b {
+				delete(l.batches, tenant)
+			}
+			b.cancel()
+		}
+		l.batchesMtx.Unlock()
+		return nil, context.Cause(ctx)
+	}
+}
+
+// doBatch closes the batch after the batch interval, sends the request, and
+// publishes the results to all callers.
+func (l *ingestLimits) doBatch(b *ingestLimitsBatch) {
+	defer close(b.done)
+	defer b.cancel()
+	timer := time.NewTimer(l.batchInterval)
+	select {
+	case <-timer.C:
+	case <-b.ctx.Done():
+		timer.Stop()
+	}
+	// Close the batch. Once removed, no more callers can join it. It has
+	// already been removed if the last caller left.
+	l.batchesMtx.Lock()
+	if l.batches[b.tenant] == b {
+		delete(l.batches, b.tenant)
+	}
+	streams := b.streams
+	l.batchesMtx.Unlock()
+	if err := b.ctx.Err(); err != nil {
+		b.err = context.Cause(b.ctx)
+		return
+	}
+	b.results, b.err = l.ExceedsLimits(b.ctx, b.tenant, streams)
 }
 
 // ExceedsLimits checks all streams against the per-tenant limits. It returns

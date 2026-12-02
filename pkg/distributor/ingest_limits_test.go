@@ -3,6 +3,7 @@ package distributor
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -257,7 +258,7 @@ func TestIngestLimits_EnforceLimits(t *testing.T) {
 				exceedsLimitsResponse:        test.response,
 				exceedsLimitsResponseErr:     test.responseErr,
 			}
-			l := newIngestLimits(&mockClient, prometheus.NewRegistry())
+			l := newIngestLimits(&mockClient, 0, 0, prometheus.NewRegistry())
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			accepted, rejected, err := l.EnforceLimits(ctx, test.tenant, test.streams)
@@ -347,7 +348,7 @@ func TestIngestLimits_ExceedsLimits(t *testing.T) {
 				exceedsLimitsResponse:        test.response,
 				exceedsLimitsResponseErr:     test.responseErr,
 			}
-			l := newIngestLimits(&mockClient, prometheus.NewRegistry())
+			l := newIngestLimits(&mockClient, 0, 0, prometheus.NewRegistry())
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			res, err := l.ExceedsLimits(ctx, test.tenant, test.streams)
@@ -360,4 +361,94 @@ func TestIngestLimits_ExceedsLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIngestLimits_EnforceLimits_Batching(t *testing.T) {
+	client := &mockIngestLimitsFrontendClient{
+		t: t,
+		exceedsLimitsResponse: &proto.ExceedsLimitsResponse{
+			Results: []*proto.ExceedsLimitsResult{{
+				StreamHash: 2,
+				Reason:     uint32(limits.ReasonMaxStreams),
+			}},
+		},
+	}
+	l := newIngestLimits(client, 50*time.Millisecond, time.Second, prometheus.NewRegistry())
+	stream := func(hash uint64) KeyedStream {
+		return KeyedStream{HashKeyNoShard: hash}
+	}
+	type result struct {
+		accepted, rejected []KeyedStream
+		err                error
+	}
+	results := make([]result, 3)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a, r, err := l.EnforceLimits(context.Background(), "test", []KeyedStream{stream(uint64(i + 1))})
+			results[i] = result{a, r, err}
+		}()
+	}
+	wg.Wait()
+	// All callers should share one request.
+	require.Equal(t, uint64(1), client.calls.Load())
+	require.Empty(t, l.batches)
+	for i, actual := range results {
+		require.NoError(t, actual.err)
+		if i == 1 {
+			require.Empty(t, actual.accepted)
+			require.Equal(t, []KeyedStream{stream(2)}, actual.rejected)
+		} else {
+			require.Equal(t, []KeyedStream{stream(uint64(i + 1))}, actual.accepted)
+			require.Empty(t, actual.rejected)
+		}
+	}
+}
+
+func TestIngestLimits_EnforceLimits_BatchingCanceled(t *testing.T) {
+	client := &mockIngestLimitsFrontendClient{t: t, exceedsLimitsResponse: &proto.ExceedsLimitsResponse{}}
+	l := newIngestLimits(client, time.Hour, time.Second, prometheus.NewRegistry())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := l.EnforceLimits(ctx, "test", []KeyedStream{{HashKeyNoShard: 1}})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, client.calls.Load())
+	require.Empty(t, l.batches)
+}
+
+func TestIngestLimits_EnforceLimits_BatchingFirstCallerCanceled(t *testing.T) {
+	client := &mockIngestLimitsFrontendClient{t: t, exceedsLimitsResponse: &proto.ExceedsLimitsResponse{}}
+	l := newIngestLimits(client, 100*time.Millisecond, time.Second, prometheus.NewRegistry())
+	ctx, cancel := context.WithCancel(context.Background())
+	firstErr := make(chan error, 1)
+	go func() {
+		_, _, err := l.EnforceLimits(ctx, "test", []KeyedStream{{HashKeyNoShard: 1}})
+		firstErr <- err
+	}()
+	// Wait for the first caller to open the batch.
+	require.Eventually(t, func() bool {
+		l.batchesMtx.Lock()
+		defer l.batchesMtx.Unlock()
+		return len(l.batches) == 1
+	}, time.Second, time.Millisecond)
+	secondErr := make(chan error, 1)
+	go func() {
+		_, _, err := l.EnforceLimits(context.Background(), "test", []KeyedStream{{HashKeyNoShard: 2}})
+		secondErr <- err
+	}()
+	require.Eventually(t, func() bool {
+		l.batchesMtx.Lock()
+		defer l.batchesMtx.Unlock()
+		for _, b := range l.batches {
+			return b.callers == 2
+		}
+		return false
+	}, time.Second, time.Millisecond)
+	cancel()
+	// The first caller returns immediately, the second still gets its result.
+	require.ErrorIs(t, <-firstErr, context.Canceled)
+	require.NoError(t, <-secondErr)
+	require.Equal(t, uint64(1), client.calls.Load())
 }
