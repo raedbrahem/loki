@@ -18,7 +18,7 @@ type Metrics struct {
 	hintLookupsCanceled prometheus.Counter
 	// hintWaitDuration measures, once per live query that reaches the hint lookup,
 	// the wall time during which at least one sub-request was held at the filter
-	// waiting for hints.
+	// waiting for hints. The query size limiter's wait is not included.
 	// Labels: status — the logline hintStatus when the query returns.
 	hintWaitDuration *prometheus.HistogramVec
 	// hintRangesReturned measures the number of time ranges returned per query.
@@ -76,7 +76,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}),
 		hintWaitDuration: promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
 			Name: "logline_query_frontend_hint_wait_seconds",
-			Help: "Wall time per live query during which at least one sub-request waited for logline hints, in seconds",
+			Help: "Wall time per live query during which at least one sub-request waited at the filter for logline hints, in seconds. The query size limiter's wait is not included.",
 			// The classic buckets extend past the default 15s hint timeout, which
 			// a query pays more than once when its sub-requests wait in waves.
 			Buckets:                         []float64{0.005, 0.025, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15, 30, 60},

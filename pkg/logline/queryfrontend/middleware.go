@@ -103,7 +103,8 @@ type hintPrefetchResult struct {
 }
 
 // waitForLookup blocks until the lookup is done, ctx ends or timeout passes,
-// and reports whether the timeout passed.
+// and reports whether the timeout passed. The wait is part of the hint-wait
+// histogram: it is the time a sub-request is held at the filter.
 func (r *hintPrefetchResult) waitForLookup(ctx context.Context, timeout time.Duration) (timedOut bool, err error) {
 	select {
 	case <-r.done:
@@ -113,6 +114,19 @@ func (r *hintPrefetchResult) waitForLookup(ctx context.Context, timeout time.Dur
 
 	r.wait.begin(time.Now())
 	defer func() { r.wait.end(time.Now()) }()
+
+	return r.awaitLookup(ctx, timeout)
+}
+
+// awaitLookup blocks until the lookup is done, ctx ends or timeout passes,
+// and reports whether the timeout passed. The query size limiter uses this
+// wait. It happens before any sub-request, so it is not hint-wait time.
+func (r *hintPrefetchResult) awaitLookup(ctx context.Context, timeout time.Duration) (timedOut bool, err error) {
+	select {
+	case <-r.done:
+		return false, nil
+	default:
+	}
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -1114,7 +1128,7 @@ func (h *loglinePrefetchHandler) observeHintWait(result *hintPrefetchResult) {
 // filter would scan the query unfiltered, so the limiter keeps that estimate.
 func (h *loglinePrefetchHandler) hintLookup(result *hintPrefetchResult) queryrange.LoglineHintLookup {
 	return func(ctx context.Context) (queryrange.LoglineHintResult, error) {
-		timedOut, err := result.waitForLookup(ctx, h.hintTimeout)
+		timedOut, err := result.awaitLookup(ctx, h.hintTimeout)
 		if err != nil || timedOut {
 			return queryrange.LoglineHintResult{}, err
 		}

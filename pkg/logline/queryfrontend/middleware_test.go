@@ -3083,6 +3083,20 @@ func TestPrefetchFilter_LoglineLookupIOStats(t *testing.T) {
 	require.Equal(t, (40 * time.Millisecond).Nanoseconds(), loglineStats.IOWait)
 }
 
+func TestAwaitLookupDoesNotRecordHintWait(t *testing.T) {
+	result := &hintPrefetchResult{done: make(chan struct{})}
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		close(result.done)
+	}()
+	start := time.Now()
+	timedOut, err := result.awaitLookup(context.Background(), time.Second)
+	require.NoError(t, err)
+	require.False(t, timedOut)
+	require.Greater(t, time.Since(start), 20*time.Millisecond)
+	require.Zero(t, result.wait.duration(time.Now()))
+}
+
 func TestWaitTracker(t *testing.T) {
 	at := func(ms int64) time.Time { return time.UnixMilli(ms) }
 	type event struct {
