@@ -141,7 +141,9 @@ func (c *ingestLimitsFrontendRingClient) walkInstances(ctx context.Context, inst
 }
 
 type ingestLimitsBatch struct {
-	tenant  string
+	tenant string
+	// streams are the streams of all callers. A stream sent by more than one
+	// caller appears more than once.
 	streams []KeyedStream
 	// callers is the number of callers still waiting for the batch.
 	callers int
@@ -310,6 +312,7 @@ func (l *ingestLimits) doBatch(b *ingestLimitsBatch) {
 		b.err = context.Cause(b.ctx)
 		return
 	}
+	// The batch is closed, so its streams are no longer modified.
 	b.results, b.err = l.ExceedsLimits(b.ctx, b.tenant, streams)
 }
 
@@ -337,17 +340,32 @@ func newExceedsLimitsRequest(tenant string, streams []KeyedStream) (*proto.Excee
 	// limits-frontend. The limits-frontend is responsible for deciding if
 	// the request would exceed the tenants limits, and if so, which streams
 	// from the request caused it to exceed its limits.
-	streamMetadata := make([]*proto.StreamMetadata, 0, len(streams))
+	//
+	// The same stream can appear more than once, such as when the streams of
+	// a batch of requests are sent together. Send it once, with the sizes
+	// added together as all of them are being ingested. The streams are not
+	// sorted, as the limits service does not need them to be.
+	var (
+		// index maps the hash of a stream to its position in unique.
+		index  = make(map[uint64]int, len(streams))
+		unique = make([]*proto.StreamMetadata, 0, len(streams))
+	)
 	for _, stream := range streams {
 		entriesSize, structuredMetadataSize := calculateStreamSizes(stream.Stream)
-		streamMetadata = append(streamMetadata, &proto.StreamMetadata{
+		totalSize := entriesSize + structuredMetadataSize
+		if i, ok := index[stream.HashKeyNoShard]; ok {
+			unique[i].TotalSize += totalSize
+			continue
+		}
+		index[stream.HashKeyNoShard] = len(unique)
+		unique = append(unique, &proto.StreamMetadata{
 			StreamHash:      stream.HashKeyNoShard,
-			TotalSize:       entriesSize + structuredMetadataSize,
+			TotalSize:       totalSize,
 			IngestionPolicy: stream.Policy,
 		})
 	}
 	return &proto.ExceedsLimitsRequest{
 		Tenant:  tenant,
-		Streams: streamMetadata,
+		Streams: unique,
 	}, nil
 }

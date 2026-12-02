@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 
+	"github.com/grafana/loki/pkg/push"
 	"github.com/grafana/loki/v3/pkg/limits"
 	"github.com/grafana/loki/v3/pkg/limits/proto"
 	"github.com/grafana/loki/v3/pkg/logproto"
@@ -24,11 +25,14 @@ type mockIngestLimitsFrontendClient struct {
 	expectedExceedsLimitsRequest *proto.ExceedsLimitsRequest
 	exceedsLimitsResponse        *proto.ExceedsLimitsResponse
 	exceedsLimitsResponseErr     error
+	// lastExceedsLimitsRequest is the most recent request received.
+	lastExceedsLimitsRequest atomic.Pointer[proto.ExceedsLimitsRequest]
 }
 
 // Implements the ingestLimitsFrontendClient interface.
 func (c *mockIngestLimitsFrontendClient) ExceedsLimits(_ context.Context, r *proto.ExceedsLimitsRequest) (*proto.ExceedsLimitsResponse, error) {
 	c.calls.Add(1)
+	c.lastExceedsLimitsRequest.Store(r)
 	if c.expectedExceedsLimitsRequest != nil {
 		require.Equal(c.t, c.expectedExceedsLimitsRequest, r)
 	}
@@ -451,4 +455,66 @@ func TestIngestLimits_EnforceLimits_BatchingFirstCallerCanceled(t *testing.T) {
 	require.ErrorIs(t, <-firstErr, context.Canceled)
 	require.NoError(t, <-secondErr)
 	require.Equal(t, uint64(1), client.calls.Load())
+}
+
+func TestIngestLimits_EnforceLimits_BatchingDeduplicates(t *testing.T) {
+	client := &mockIngestLimitsFrontendClient{
+		t: t,
+		exceedsLimitsResponse: &proto.ExceedsLimitsResponse{
+			Results: []*proto.ExceedsLimitsResult{{
+				StreamHash: 1,
+				Reason:     uint32(limits.ReasonMaxStreams),
+			}},
+		},
+	}
+	l := newIngestLimits(client, 50*time.Millisecond, time.Second, prometheus.NewRegistry())
+	// Each stream has one 10 byte entry.
+	stream := func(hash uint64) KeyedStream {
+		return KeyedStream{
+			HashKeyNoShard: hash,
+			Stream: logproto.InternalStreamAdapter{
+				ResourceLogs: []logproto.ResourceLogs{{
+					ScopeLogs: []logproto.ScopeLogs{{
+						Entries: []push.Entry{{Line: "0123456789"}},
+					}},
+				}},
+			},
+		}
+	}
+	var (
+		wg                              sync.WaitGroup
+		acceptedA, rejectedA, acceptedB []KeyedStream
+		rejectedB                       []KeyedStream
+		errA, errB                      error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		acceptedA, rejectedA, errA = l.EnforceLimits(context.Background(), "test", []KeyedStream{stream(3), stream(1)})
+	}()
+	go func() {
+		defer wg.Done()
+		acceptedB, rejectedB, errB = l.EnforceLimits(context.Background(), "test", []KeyedStream{stream(1), stream(2)})
+	}()
+	wg.Wait()
+	// Both callers must be in the same batch for the test to be meaningful.
+	require.Equal(t, uint64(1), client.calls.Load())
+	// Streams are sent once, however many callers sent them. Stream 1 is sent
+	// by both callers, so its sizes are added together. The order depends on
+	// which caller arrived first.
+	req := client.lastExceedsLimitsRequest.Load()
+	require.Equal(t, "test", req.Tenant)
+	require.ElementsMatch(t, []*proto.StreamMetadata{
+		{StreamHash: 1, TotalSize: 20},
+		{StreamHash: 2, TotalSize: 10},
+		{StreamHash: 3, TotalSize: 10},
+	}, req.Streams)
+	// Each caller gets only its own streams, in the order it sent them, and
+	// both see stream 1 rejected.
+	require.NoError(t, errA)
+	require.Equal(t, []KeyedStream{stream(3)}, acceptedA)
+	require.Equal(t, []KeyedStream{stream(1)}, rejectedA)
+	require.NoError(t, errB)
+	require.Equal(t, []KeyedStream{stream(2)}, acceptedB)
+	require.Equal(t, []KeyedStream{stream(1)}, rejectedB)
 }
