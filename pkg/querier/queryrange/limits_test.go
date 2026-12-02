@@ -1326,15 +1326,15 @@ func TestSplitBytesRead(t *testing.T) {
 
 	t.Run("returns the bytes unchanged when the request has one split", func(t *testing.T) {
 		oneSplit := []queryrangebase.Request{&LokiRequest{StartTs: from, EndTs: to}}
-		require.Equal(t, uint64(1000), splitBytesRead(1000, syntax.MatcherRange{Interval: time.Hour}, from, to, time.Time{}, oneSplit))
+		require.Equal(t, uint64(1000), splitBytesRead(1000, syntax.MatcherRange{Interval: time.Hour}, from, to, time.Time{}, oneSplit, false))
 	})
 
 	t.Run("returns the bytes unchanged when the matcher group has no range vector interval", func(t *testing.T) {
-		require.Equal(t, uint64(1000), splitBytesRead(1000, syntax.MatcherRange{}, from, to, time.Time{}, twoSplits))
+		require.Equal(t, uint64(1000), splitBytesRead(1000, syntax.MatcherRange{}, from, to, time.Time{}, twoSplits, false))
 	})
 
 	t.Run("returns the bytes unchanged when the request is not split", func(t *testing.T) {
-		require.Equal(t, uint64(1000), splitBytesRead(1000, syntax.MatcherRange{Interval: time.Hour}, from, to, time.Time{}, nil))
+		require.Equal(t, uint64(1000), splitBytesRead(1000, syntax.MatcherRange{Interval: time.Hour}, from, to, time.Time{}, nil, false))
 	})
 
 	t.Run("returns the bytes unchanged when the split windows do not overlap", func(t *testing.T) {
@@ -1342,16 +1342,16 @@ func TestSplitBytesRead(t *testing.T) {
 			&LokiRequest{StartTs: from, EndTs: from.Add(time.Minute)},
 			&LokiRequest{StartTs: to.Add(-time.Minute), EndTs: to},
 		}
-		require.Equal(t, uint64(1000), splitBytesRead(1000, syntax.MatcherRange{Interval: time.Minute}, from, to, time.Time{}, gappedSplits))
+		require.Equal(t, uint64(1000), splitBytesRead(1000, syntax.MatcherRange{Interval: time.Minute}, from, to, time.Time{}, gappedSplits, false))
 	})
 
 	t.Run("scales the bytes by the time that the overlapping split windows read", func(t *testing.T) {
-		require.Equal(t, uint64(1500), splitBytesRead(1000, syntax.MatcherRange{Interval: time.Hour}, from, to, time.Time{}, twoSplits))
+		require.Equal(t, uint64(1500), splitBytesRead(1000, syntax.MatcherRange{Interval: time.Hour}, from, to, time.Time{}, twoSplits, false))
 	})
 
 	t.Run("clips the stats and the split windows at the lookback start", func(t *testing.T) {
 		lookbackStart := from.Add(-40 * time.Minute)
-		require.Equal(t, uint64(1600), splitBytesRead(1000, syntax.MatcherRange{Interval: time.Hour}, from, to, lookbackStart, twoSplits))
+		require.Equal(t, uint64(1600), splitBytesRead(1000, syntax.MatcherRange{Interval: time.Hour}, from, to, lookbackStart, twoSplits, false))
 	})
 
 	t.Run("applies the lookback start to the windows that the offset shifts back", func(t *testing.T) {
@@ -1360,7 +1360,7 @@ func TestSplitBytesRead(t *testing.T) {
 		require.Equal(t, uint64(1600), splitBytesRead(1000, grp, from.Add(20*time.Minute), to.Add(20*time.Minute), lookbackStart, []queryrangebase.Request{
 			&LokiRequest{StartTs: from.Add(20 * time.Minute), EndTs: from.Add(40 * time.Minute)},
 			&LokiRequest{StartTs: from.Add(40 * time.Minute), EndTs: to.Add(20 * time.Minute)},
-		}))
+		}, false))
 	})
 
 	t.Run("scales the bytes by the read time when 1h splits each read a 24h range interval", func(t *testing.T) {
@@ -1369,8 +1369,68 @@ func TestSplitBytesRead(t *testing.T) {
 		for start := from; start.Before(dayTo); start = start.Add(time.Hour) {
 			hourlySplits = append(hourlySplits, &LokiRequest{StartTs: start, EndTs: start.Add(time.Hour)})
 		}
-		require.Equal(t, uint64(12500), splitBytesRead(1000, syntax.MatcherRange{Interval: 24 * time.Hour}, from, dayTo, time.Time{}, hourlySplits))
+		require.Equal(t, uint64(12500), splitBytesRead(1000, syntax.MatcherRange{Interval: 24 * time.Hour}, from, dayTo, time.Time{}, hourlySplits, false))
 	})
+
+	t.Run("scales hinted bytes by the most splits that read one instant", func(t *testing.T) {
+		// The average re-read of these two windows is 1.5. Hinted chunks can all
+		// sit in the overlap, which both splits read.
+		require.Equal(t, uint64(2000), splitBytesRead(1000, syntax.MatcherRange{Interval: time.Hour}, from, to, time.Time{}, twoSplits, true))
+	})
+
+	t.Run("scales hinted bytes by every split whose lookback covers one instant", func(t *testing.T) {
+		dayTo := from.Add(24 * time.Hour)
+		hourlySplits := make([]queryrangebase.Request, 0, 24)
+		for start := from; start.Before(dayTo); start = start.Add(time.Hour) {
+			hourlySplits = append(hourlySplits, &LokiRequest{StartTs: start, EndTs: start.Add(time.Hour)})
+		}
+		require.Equal(t, uint64(24000), splitBytesRead(1000, syntax.MatcherRange{Interval: 24 * time.Hour}, from, dayTo, time.Time{}, hourlySplits, true))
+	})
+}
+
+// staticSplitter returns one fixed split list. It is not safe for concurrent use.
+type staticSplitter struct {
+	splits []queryrangebase.Request
+}
+
+func (s staticSplitter) split(time.Time, []string, queryrangebase.Request) ([]queryrangebase.Request, bool) {
+	return s.splits, true
+}
+
+func TestQuerySizeLimiter_HintedSplitOverlapUsesTheMax(t *testing.T) {
+	from := time.Date(2026, 10, 9, 16, 40, 0, 0, time.UTC)
+	to := from.Add(time.Hour)
+	engine := testEngineOpts
+	engine.MaxLookBackPeriod = 0
+	stats := queryrangebase.HandlerFunc(func(_ context.Context, req queryrangebase.Request) (queryrangebase.Response, error) {
+		bytes := uint64(2000)
+		if req.(*logproto.IndexStatsRequest).HintRanges != nil {
+			// The average overlap of the two splits would scale this to 1800.
+			// Both splits read the overlap, so hinted chunks there scale to 2400.
+			bytes = 1200
+		}
+		return &IndexStatsResponse{Response: &logproto.IndexStatsResponse{Bytes: bytes}}, nil
+	})
+	middleware := newSplitQuerySizeLimiterMiddleware(engine, util_log.Logger, fakeLimits{maxQueryBytesRead: 2200}, staticSplitter{splits: []queryrangebase.Request{
+		&LokiRequest{StartTs: from, EndTs: from.Add(20 * time.Minute)},
+		&LokiRequest{StartTs: from.Add(20 * time.Minute), EndTs: to},
+	}}, false, stats)
+	ctx := user.InjectOrgID(context.Background(), "foo")
+	ctx = WithLoglineHintLookup(ctx, func(context.Context) (LoglineHintResult, error) {
+		return LoglineHintResult{
+			Ranges:         &logproto.HintTimeRanges{Ranges: []logproto.HintTimeRange{{Start: from, End: from.Add(time.Minute)}}},
+			IngesterCutoff: to,
+		}, nil
+	})
+	_, err := middleware.Wrap(queryrangebase.HandlerFunc(func(context.Context, queryrangebase.Request) (queryrangebase.Response, error) {
+		return &LokiResponse{Status: "success"}, nil
+	})).Do(ctx, &LokiRequest{
+		Query:   `sum(count_over_time({app="foo"}[1h]))`,
+		StartTs: from,
+		EndTs:   to,
+		Path:    "/query_range",
+	})
+	require.ErrorIs(t, err, logqlerr.ErrMaxQueryBytesRead)
 }
 
 func TestAcquireWithTiming(t *testing.T) {

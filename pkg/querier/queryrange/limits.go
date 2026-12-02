@@ -563,7 +563,7 @@ func (q *querySizeLimiter) getBytesForQueryAndRange(ctx context.Context, query s
 	combinedStats.Bytes = 0
 	for i, grp := range matcherGroups {
 		if matcherStats[i] != nil {
-			combinedStats.Bytes += splitBytesRead(matcherStats[i].Bytes, grp, from, to, lookbackStart, splits)
+			combinedStats.Bytes += splitBytesRead(matcherStats[i].Bytes, grp, from, to, lookbackStart, splits, hints != nil)
 		}
 	}
 
@@ -771,21 +771,76 @@ func splitPassesThrough(readEnd, ingesterCutoff, minDate time.Time) bool {
 // The scaling assumes that the matcher group stores data at a constant rate. It scales the
 // stats instead of sending one index request per split, so that the index load does not
 // grow with the number of splits.
-func splitBytesRead(bytes uint64, grp syntax.MatcherRange, from, to, lookbackStart time.Time, splits []queryrangebase.Request) uint64 {
+//
+// hinted stats are not spread evenly: the chunks that overlap the hint ranges can all sit
+// in the splits that read a byte the most times. Scale by that overlap instead of the
+// average, so the recheck does not under-count them. The unfiltered estimate keeps the
+// average.
+func splitBytesRead(bytes uint64, grp syntax.MatcherRange, from, to, lookbackStart time.Time, splits []queryrangebase.Request, hinted bool) uint64 {
 	if grp.Interval <= 0 || len(splits) < 2 {
 		return bytes
 	}
 
 	covered := readWindow(grp, from, to, lookbackStart)
+	if covered <= 0 {
+		return bytes
+	}
+	if hinted {
+		if overlap := maxSplitOverlap(grp, lookbackStart, splits); overlap > 1 {
+			return bytes * overlap
+		}
+		return bytes
+	}
+
 	var read time.Duration
 	for _, s := range splits {
 		read += readWindow(grp, s.GetStart(), s.GetEnd(), lookbackStart)
 	}
-	if covered <= 0 || read <= covered {
+	if read <= covered {
 		return bytes
 	}
 
 	return uint64(float64(bytes) * float64(read) / float64(covered))
+}
+
+// maxSplitOverlap returns how many split read windows cover one instant, at the
+// instant where that number is highest. Windows are half-open, so a window that
+// only starts where another ends does not overlap it.
+func maxSplitOverlap(grp syntax.MatcherRange, lookbackStart time.Time, splits []queryrangebase.Request) uint64 {
+	type event struct {
+		at int64
+		d  int
+	}
+	events := make([]event, 0, len(splits)*2)
+	for _, s := range splits {
+		start := s.GetStart().Add(-grp.Interval - grp.Offset)
+		end := s.GetEnd().Add(-grp.Offset)
+		if !lookbackStart.IsZero() && start.Before(lookbackStart) {
+			start = lookbackStart
+		}
+		if !end.After(start) {
+			continue
+		}
+		events = append(events, event{start.UnixNano(), 1}, event{end.UnixNano(), -1})
+	}
+	sort.Slice(events, func(i, j int) bool {
+		if events[i].at == events[j].at {
+			// An end releases the window before a start at the same instant acquires it.
+			return events[i].d < events[j].d
+		}
+		return events[i].at < events[j].at
+	})
+	var current, maxConcurrent int
+	for _, e := range events {
+		current += e.d
+		if current > maxConcurrent {
+			maxConcurrent = current
+		}
+	}
+	if maxConcurrent < 1 {
+		return 1
+	}
+	return uint64(maxConcurrent)
 }
 
 // readWindow returns the time that the matcher group grp reads for the range [start, end]:
