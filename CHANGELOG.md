@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.0.0-rc.7](https://github.com/grafana/loki/compare/v4.0.0-rc.6...v4.0.0-rc.7) (2026-12-03)
+
+
+### Features
+
+* **kafka:** Support configurable SASL mechanism [release-4.0.0] ([#26847](https://github.com/grafana/loki/issues/26847)) ([2ed7771](https://github.com/grafana/loki/commit/2ed7771a204eeacea0962938f5df22f799a29140))
+
 ## [4.0.0-rc.6](https://github.com/grafana/loki/compare/v4.0.0-rc.5...v4.0.0-rc.6) (2026-11-27)
 
 
